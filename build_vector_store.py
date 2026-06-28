@@ -1,0 +1,80 @@
+"""
+第一步：把 docs/ 里的 PDF 读进来，切块，嵌入，持久化到 chroma_db/
+只需要跑一次（或者新增 PDF 后重跑）。
+"""
+
+import os
+import time
+import shutil
+from pathlib import Path
+from dotenv import load_dotenv
+
+from langchain_community.document_loaders import PyPDFDirectoryLoader
+from langchain_text_splitters import RecursiveCharacterTextSplitter
+from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from langchain_chroma import Chroma
+
+load_dotenv()
+
+DOCS_DIR = "docs"
+CHROMA_DIR = "chroma_db"
+CHUNK_SIZE = 800
+CHUNK_OVERLAP = 100
+BATCH_SIZE = 80       # 免费层限额 100 次/分钟，每批留余量
+BATCH_PAUSE = 65      # 批次间等待（秒），确保不超限
+
+
+def main():
+    # 1. 加载 PDF
+    print(f"正在加载 {DOCS_DIR}/ 下的 PDF...")
+    loader = PyPDFDirectoryLoader(DOCS_DIR)
+    docs = loader.load()
+    print(f"  共加载 {len(docs)} 页")
+
+    if not docs:
+        print("没有找到 PDF，请把课件放到 docs/ 文件夹里再运行。")
+        return
+
+    # 2. 切块
+    splitter = RecursiveCharacterTextSplitter(
+        chunk_size=CHUNK_SIZE,
+        chunk_overlap=CHUNK_OVERLAP,
+        separators=["\n\n", "\n", "。", ".", " ", ""],
+    )
+    chunks = splitter.split_documents(docs)
+    print(f"  切成 {len(chunks)} 个 chunk（大小={CHUNK_SIZE}，重叠={CHUNK_OVERLAP}）")
+
+    # 3. 嵌入 + 持久化（分批，避免免费层限速）
+    print("正在嵌入并写入向量库...")
+    embeddings = GoogleGenerativeAIEmbeddings(model="gemini-embedding-001")
+
+    if Path(CHROMA_DIR).exists():
+        shutil.rmtree(CHROMA_DIR)
+        print(f"  已清空旧的 {CHROMA_DIR}/")
+
+    total = len(chunks)
+    vectorstore = None
+    for i in range(0, total, BATCH_SIZE):
+        batch = chunks[i : i + BATCH_SIZE]
+        if vectorstore is None:
+            vectorstore = Chroma.from_documents(
+                documents=batch,
+                embedding=embeddings,
+                persist_directory=CHROMA_DIR,
+            )
+        else:
+            vectorstore.add_documents(batch)
+
+        done = min(i + BATCH_SIZE, total)
+        print(f"  [{done}/{total}] 已嵌入")
+
+        if done < total:
+            print(f"  限速等待 {BATCH_PAUSE}s...")
+            time.sleep(BATCH_PAUSE)
+
+    print(f"  向量库已保存到 {CHROMA_DIR}/，共 {vectorstore._collection.count()} 条向量")
+    print("完成！现在可以运行 rag_persistent.py 来提问了。")
+
+
+if __name__ == "__main__":
+    main()
