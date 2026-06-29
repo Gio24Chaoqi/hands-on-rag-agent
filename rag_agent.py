@@ -36,7 +36,7 @@ def format_docs(docs):
 @tool
 def search_course_notes(query: str) -> str:
     """
-    在深度学习课件向量库中搜索相关内容。
+    在数据服务课件向量库中搜索相关内容。
     当需要回答课程知识点、概念定义、算法细节时调用。
     query 应为简洁的中英文关键词或短句。
     """
@@ -48,7 +48,7 @@ def search_course_notes(query: str) -> str:
     return format_docs(docs)
 
 
-SYSTEM_PROMPT = """你是一个深度学习课程的智能学习助手。
+SYSTEM_PROMPT = """你是一个数据服务课程的智能学习助手。
 
 你有一个工具 `search_course_notes`，可以在课件向量库中检索内容。
 使用原则：

@@ -2,7 +2,7 @@
 
 从零开始，一步步手搓一个 RAG + Agent 系统，理解每一块为什么存在，再做工程化。
 
-使用 Gemini API（免费层，无需信用卡）+ LangChain + LangGraph + ChromaDB，全程不靠 OpenAI。
+使用 Gemini API（免费层，无需信用卡）+ LangChain + LangGraph + ChromaDB + FastAPI，全程不靠 OpenAI。
 
 ---
 
@@ -22,10 +22,13 @@ Day 2
 ├── 5. 从磁盘加载 + 问答 + 显示来源页码   rag_persistent.py
 └── 6. RAG 变成 Agent（LLM 自主决策）    rag_agent.py
 
+Day 3
+├── 7. FastAPI 接口（同步 + SSE 流式）   api.py
+└── 8. 聊天前端（Markdown 渲染 + 来源）  index.html
+
 Coming soon
-├── 7. FastAPI 接口
-├── 8. LLM-as-Judge 评测
-└── 9. Docker + GitHub
+├── 9. LLM-as-Judge 评测
+└── 10. Docker + GitHub
 ```
 
 ---
@@ -37,7 +40,7 @@ Coming soon
 ```bash
 conda create -n fin-rag python=3.11
 conda activate fin-rag
-pip install langchain-google-genai langchain-chroma chromadb langchain-community langchain langchain-text-splitters pypdf python-dotenv langgraph
+pip install langchain-google-genai langchain-chroma chromadb langchain-community langchain langchain-text-splitters pypdf python-dotenv langgraph fastapi "uvicorn[standard]"
 ```
 
 ### 2. 配置 API Key
@@ -50,7 +53,7 @@ GOOGLE_API_KEY=你的key粘在这里
 
 > `.env` 已被 `.gitignore` 排除，不会被提交。
 
-### 3. 准备文档（可选，用于持久化 RAG）
+### 3. 准备文档
 
 把任意 PDF 放入 `docs/` 文件夹（课件、文档、笔记均可），然后建库：
 
@@ -60,11 +63,21 @@ python build_vector_store.py
 
 > 免费层限速 100 次/分钟，782 个 chunk 约需 10 分钟建完，之后每次秒级加载。
 
+### 4. 启动 API 服务
+
+```bash
+uvicorn api:app --reload
+```
+
+服务启动后：
+- 接口文档（自动生成）：`http://localhost:8000/docs`
+- 聊天前端：直接在浏览器打开 `index.html`
+
 ---
 
 ## 各脚本说明
 
-| 脚本 | 运行方式 | 说明 |
+| 文件 | 运行方式 | 说明 |
 |---|---|---|
 | `hello_llm.py` | `python hello_llm.py` | 最小 LLM 调用，确认环境和 key 正常 |
 | `manual_rag.py` | `python manual_rag.py` | 手动粘 context，对比有无资料的回答差别 |
@@ -74,6 +87,31 @@ python build_vector_store.py
 | `build_vector_store.py` | `python build_vector_store.py` | 一次性建持久化向量库（先跑这个） |
 | `rag_persistent.py` | `python rag_persistent.py` | 从磁盘加载向量库，交互式问答，显示命中来源 |
 | `rag_agent.py` | `python rag_agent.py` | LangGraph Agent，LLM 自主决定要不要检索 |
+| `api.py` | `uvicorn api:app --reload` | FastAPI 服务，暴露 HTTP 接口（同步 + SSE 流式） |
+| `index.html` | 浏览器直接打开 | 聊天前端，流式渲染回答 + 来源 badge |
+
+---
+
+## API 接口
+
+服务启动后（`uvicorn api:app --reload`）暴露三个端点：
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| `GET` | `/health` | 健康检查，返回向量库条数 |
+| `POST` | `/chat` | 同步聊天，等回答生成完毕后一次性返回 |
+| `POST` | `/chat/stream` | 流式聊天（SSE），逐字推送 token |
+
+### 流式接口事件格式
+
+`/chat/stream` 返回 Server-Sent Events，每条格式为 `data: {json}\n\n`：
+
+| `type` | 含义 | 附带字段 |
+|---|---|---|
+| `searching` | Agent 正在检索 | `query`：检索词 |
+| `sources` | 检索命中的来源 | `sources`：来源列表 |
+| `token` | LLM 生成的文字片段 | `content`：文本 |
+| `done` | 流结束 | — |
 
 ---
 
@@ -94,6 +132,14 @@ python build_vector_store.py
 | 检索几次 | 固定 1 次 | 可以 0 次或多次 |
 | 问"你好" | 浪费一次检索 | 直接回答 |
 
+**SSE vs WebSocket**
+
+| | SSE | WebSocket |
+|---|---|---|
+| 方向 | 服务端 → 客户端（单向） | 双向 |
+| 协议 | 普通 HTTP | 需要升级握手 |
+| 适合 | LLM 流式输出、通知推送 | 实时聊天室、协作文档 |
+
 ---
 
 ## 项目结构
@@ -113,8 +159,11 @@ fin-rag-dev/
 ├── build_vector_store.py
 ├── rag_persistent.py
 ├── rag_agent.py
+├── api.py                  # FastAPI 服务
+├── index.html              # 聊天前端
 ├── RAG_学习笔记_Day1.md
-└── RAG_学习笔记_Day2.md
+├── RAG_学习笔记_Day2.md
+└── RAG_学习笔记_Day3.md
 ```
 
 ---
@@ -123,6 +172,7 @@ fin-rag-dev/
 
 - [Day 1 笔记](RAG_学习笔记_Day1.md)：LLM 调用、手动 RAG、embedding、向量库
 - [Day 2 笔记](RAG_学习笔记_Day2.md)：持久化向量库、PDF 切块、限速处理、LangGraph Agent
+- [Day 3 笔记](RAG_学习笔记_Day3.md)：FastAPI、SSE 流式接口、前端聊天页面、Markdown 渲染
 
 ---
 
