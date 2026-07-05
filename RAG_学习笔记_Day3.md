@@ -225,11 +225,9 @@ function renderMd(text) {
 
 | 坑 | 表面现象 | 真正原因 | 解法 |
 |---|---|---|---|
-| `429 RESOURCE_EXHAUSTED` | API 调用失败 | 把模型名从 `gemini-3.1-flash-lite` 改成了 `gemini-2.0-flash-lite`，新名字在这个 key 下没有配额 | 改回原来的模型名 |
 | PowerShell `curl` 报错 | 参数格式错误 | PowerShell 里 `curl` 是 `Invoke-WebRequest` 的别名，语法和 bash curl 不同 | 用 `Invoke-RestMethod`（`irm`） |
 | `on_tool_end` 的 `output` 报 `TypeError` | `expected string, got ToolMessage` | LangGraph v2 事件里 `output` 是 `ToolMessage` 对象，不是字符串 | `raw.content if hasattr(raw, "content") else str(raw)` |
 | 列表间距超大 | 渲染出来每条之间有大空行 | `white-space: pre-wrap` 把 marked 生成的 HTML 标签间 `\n` 当成真实换行渲染出来了 | 把 `pre-wrap` 只留给用户气泡（纯文本），助手气泡渲染的是 HTML，不需要它 |
-| 列表间距修了好几次没效果 | CSS 改了不生效 | 浏览器缓存了旧版 HTML | 每次改前端后用 `Ctrl+Shift+R` 硬刷新 |
 
 > **调试心法**：列表间距那个坑绕了很多圈（先改 `li > p` margin → 再加 `renderMd` 正则 → 再换 DOM unwrap），最后是打开 F12 选中有问题的元素，直接看 Computed 盒模型，才发现真凶是 `white-space: pre-wrap`，不是 `<p>` 的 margin。**遇到 CSS 问题，比猜代码更快的路是 DevTools 直接看。**
 
