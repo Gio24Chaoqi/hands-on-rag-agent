@@ -1,12 +1,13 @@
 from pathlib import Path
 from dotenv import load_dotenv
-from langchain_google_genai import GoogleGenerativeAIEmbeddings, ChatGoogleGenerativeAI
 from langchain_chroma import Chroma
+
+from model_provider import create_chat_model, create_embeddings
 
 load_dotenv(dotenv_path=Path(__file__).parent / ".env")
 
-embeddings = GoogleGenerativeAIEmbeddings(model="gemini-embedding-001")
-llm = ChatGoogleGenerativeAI(model="gemini-3.1-flash-lite", temperature=0)
+embeddings = create_embeddings()
+llm = create_chat_model(temperature=0)
 
 # ---------- 知识库（和上一步一样）----------
 texts = [
@@ -37,7 +38,7 @@ def rag_answer(question: str) -> str:
 {question}
 """
     # 3) 模型作答
-    return llm.invoke(prompt).text
+    return llm.invoke(prompt).content
 
 
 if __name__ == "__main__":

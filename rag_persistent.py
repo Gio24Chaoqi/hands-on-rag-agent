@@ -6,14 +6,15 @@
 import os
 from dotenv import load_dotenv
 
-from langchain_google_genai import GoogleGenerativeAIEmbeddings, ChatGoogleGenerativeAI
 from langchain_chroma import Chroma
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import StrOutputParser
 
+from model_provider import create_chat_model, create_embeddings
+
 load_dotenv()
 
-CHROMA_DIR = "chroma_db"
+CHROMA_DIR = os.getenv("CHROMA_DIR", "chroma_db_bailian")
 TOP_K = 4  # 每次检索返回几个 chunk
 
 PROMPT_TEMPLATE = """你是一个学习助手，根据下面的参考资料回答问题。
@@ -38,7 +39,7 @@ def format_docs(docs):
 
 def build_chain():
     prompt = ChatPromptTemplate.from_template(PROMPT_TEMPLATE)
-    llm = ChatGoogleGenerativeAI(model="gemini-3.1-flash-lite", temperature=0.2)
+    llm = create_chat_model(temperature=0.2)
     return prompt | llm | StrOutputParser()
 
 
@@ -57,7 +58,7 @@ def print_sources(docs):
 
 def main():
     print("加载向量库...")
-    embeddings = GoogleGenerativeAIEmbeddings(model="gemini-embedding-001")
+    embeddings = create_embeddings()
     vectorstore = Chroma(
         persist_directory=CHROMA_DIR,
         embedding_function=embeddings,

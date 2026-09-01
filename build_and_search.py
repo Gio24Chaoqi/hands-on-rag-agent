@@ -1,11 +1,12 @@
 from pathlib import Path
 from dotenv import load_dotenv
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_chroma import Chroma
+
+from model_provider import create_embeddings
 
 load_dotenv(dotenv_path=Path(__file__).parent / ".env")
 
-embeddings = GoogleGenerativeAIEmbeddings(model="gemini-embedding-001")
+embeddings = create_embeddings()
 
 # ---------- 1) 我们的"知识库"：几段财务资料 ----------
 texts = [

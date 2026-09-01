@@ -26,8 +26,18 @@
       gap: 14px;
       flex-shrink: 0;
     }
+    header > div:first-child { flex: 1; }
     header h1 { font-size: 17px; font-weight: 600; letter-spacing: 0.3px; }
     #statusText { font-size: 12px; opacity: 0.55; margin-top: 2px; }
+    #newChatBtn {
+      color: #fff;
+      background: rgba(255,255,255,0.1);
+      border: 1px solid rgba(255,255,255,0.2);
+      border-radius: 9px;
+      padding: 7px 12px;
+      cursor: pointer;
+    }
+    #newChatBtn:hover { background: rgba(255,255,255,0.17); }
 
     /* ── Chat area ── */
     #chat {
@@ -210,6 +220,7 @@
     <h1>课程 RAG 助手</h1>
     <div id="statusText">连接中...</div>
   </div>
+  <button id="newChatBtn" onclick="newChat()">新对话</button>
 </header>
 
 <div id="chat">
@@ -227,7 +238,16 @@
 </footer>
 
 <script>
-const API = 'http://localhost:8000';
+// 通过 FastAPI/Docker 访问时使用同源地址；直接双击 HTML 时仍兼容本地 API。
+const API = window.location.protocol === 'file:' ? 'http://localhost:8000' : window.location.origin;
+const SESSION_KEY = 'rag_session_id';
+
+function createSessionId() {
+  return crypto.randomUUID?.() ?? `${Date.now()}-${Math.random().toString(16).slice(2)}`;
+}
+
+let sessionId = sessionStorage.getItem(SESSION_KEY) || createSessionId();
+sessionStorage.setItem(SESSION_KEY, sessionId);
 
 // LLM 输出的列表项之间常有空行，marked 会判定为 loose 列表，把每个 <li> 的文字
 // 包进 <p>。<p> 带默认上下 margin，会让列表项间距偏大，这里用 DOM 把 <p> 拆开。
@@ -243,13 +263,15 @@ function renderMd(text) {
 
 fetch(`${API}/health`)
   .then(r => r.json())
-  .then(d => { document.getElementById('statusText').textContent = `已加载 ${d.doc_count} 条向量`; })
+  .then(d => {
+    document.getElementById('statusText').textContent =
+      `已加载 ${d.doc_count} 条向量 · 召回 ${d.retrieval_k} → 重排 ${d.rerank_top_k} · 记忆已开启`;
+  })
   .catch(() => { document.getElementById('statusText').textContent = '无法连接 API'; });
 
 const chatEl   = document.getElementById('chat');
 const inputEl  = document.getElementById('input');
 const sendBtn  = document.getElementById('sendBtn');
-const welcome  = document.getElementById('welcome');
 
 inputEl.addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
@@ -263,11 +285,27 @@ function scrollBottom() {
   chatEl.scrollTop = chatEl.scrollHeight;
 }
 
+async function newChat() {
+  const oldSessionId = sessionId;
+  sessionId = createSessionId();
+  sessionStorage.setItem(SESSION_KEY, sessionId);
+  chatEl.innerHTML = `<div class="welcome" id="welcome">
+    <strong>新对话已开始。</strong><br>
+    上一段对话的记忆已清除。
+  </div>`;
+  inputEl.focus();
+  try {
+    await fetch(`${API}/sessions/${encodeURIComponent(oldSessionId)}`, { method: 'DELETE' });
+  } catch {
+    // 界面已切换到新 ID；即使服务端暂时断线，旧记忆也不会被新对话读取。
+  }
+}
+
 async function send() {
   const q = inputEl.value.trim();
   if (!q || sendBtn.disabled) return;
 
-  welcome?.remove();
+  document.getElementById('welcome')?.remove();
   inputEl.value = '';
   sendBtn.disabled = true;
 
@@ -307,7 +345,7 @@ async function send() {
     const res = await fetch(`${API}/chat/stream`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ question: q }),
+      body: JSON.stringify({ question: q, session_id: sessionId }),
     });
 
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -344,14 +382,23 @@ async function send() {
           bubble.appendChild(cursor);
           scrollBottom();
 
+        } else if (ev.type === 'error') {
+          bubble.innerHTML = `<strong>请求失败</strong><br>${esc(ev.message)}`;
+          cursor.remove();
+          hintEl.remove();
+
         } else if (ev.type === 'done') {
+          if (ev.session_id) {
+            sessionId = ev.session_id;
+            sessionStorage.setItem(SESSION_KEY, sessionId);
+          }
           cursor.remove();
           if (!hintEl.childNodes.length) hintEl.remove();
         }
       }
     }
   } catch (err) {
-    bubble.innerHTML = '请求出错：' + esc(err.message);
+    bubble.innerHTML = '无法连接后端服务：' + esc(err.message);
     cursor.remove();
   }
 

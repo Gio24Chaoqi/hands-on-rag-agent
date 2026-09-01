@@ -2,7 +2,7 @@
 .env
 
 # 向量库（可以用 build_vector_store.py 重建，不需要版本管理）
-chroma_db/
+chroma_db*/
 
 # 课件文件夹（体积大、版权问题，仅保留目录占位符）
 docs/*
@@ -10,6 +10,7 @@ docs/*
 
 # Python 缓存
 __pycache__/
+.pytest_cache/
 *.pyc
 *.pyo
 *.pyd

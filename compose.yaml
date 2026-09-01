@@ -1,0 +1,32 @@
+name: fin-rag
+
+x-rag-common: &rag-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+  env_file:
+    - .env
+  environment:
+    CHROMA_DIR: /app/chroma_db_bailian
+    DOCS_DIR: /app/docs
+  volumes:
+    - ./chroma_db_bailian:/app/chroma_db_bailian
+  init: true
+
+services:
+  rag-api:
+    <<: *rag-common
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    restart: unless-stopped
+
+  # 需要新增/更新 PDF 时手动运行：
+  # docker compose --profile tools run --rm rag-indexer
+  rag-indexer:
+    <<: *rag-common
+    profiles: ["tools"]
+    command: ["python", "build_vector_store.py"]
+    volumes:
+      - ./chroma_db_bailian:/app/chroma_db_bailian
+      - ./docs:/app/docs:ro
+    restart: "no"

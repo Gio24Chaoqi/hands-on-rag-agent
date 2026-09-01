@@ -1,27 +1,37 @@
 """
-第一步：把 docs/ 里的 PDF 读进来，切块，嵌入，持久化到 chroma_db/
+第一步：把 docs/ 里的 PDF 读进来，切块，嵌入，持久化到 chroma_db_bailian/
 只需要跑一次（或者新增 PDF 后重跑）。
 """
 
 import os
-import time
 import shutil
 from pathlib import Path
 from dotenv import load_dotenv
 
 from langchain_community.document_loaders import PyPDFDirectoryLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
 from langchain_chroma import Chroma
+
+from model_provider import EMBEDDING_MODEL, create_embeddings
 
 load_dotenv()
 
-DOCS_DIR = "docs"
-CHROMA_DIR = "chroma_db"
+BASE_DIR = Path(__file__).resolve().parent
+DOCS_DIR = os.getenv("DOCS_DIR", str(BASE_DIR / "docs"))
+CHROMA_DIR = os.getenv("CHROMA_DIR", str(BASE_DIR / "chroma_db_bailian"))
 CHUNK_SIZE = 800
 CHUNK_OVERLAP = 100
-BATCH_SIZE = 80       # 免费层限额 100 次/分钟，每批留余量
-BATCH_PAUSE = 65      # 批次间等待（秒），确保不超限
+BATCH_SIZE = 10       # text-embedding-v4 每次最多发送 10 个 chunk
+
+
+def clear_directory(path: Path):
+    """清空目录内容但保留目录本身，兼容 Docker bind mount。"""
+    path.mkdir(parents=True, exist_ok=True)
+    for child in path.iterdir():
+        if child.is_dir():
+            shutil.rmtree(child)
+        else:
+            child.unlink()
 
 
 def main():
@@ -46,10 +56,12 @@ def main():
 
     # 3. 嵌入 + 持久化（分批，避免免费层限速）
     print("正在嵌入并写入向量库...")
-    embeddings = GoogleGenerativeAIEmbeddings(model="gemini-embedding-001")
+    embeddings = create_embeddings()
+    print(f"  Embedding 模型：{EMBEDDING_MODEL}")
 
-    if Path(CHROMA_DIR).exists():
-        shutil.rmtree(CHROMA_DIR)
+    chroma_path = Path(CHROMA_DIR)
+    if chroma_path.exists() and any(chroma_path.iterdir()):
+        clear_directory(chroma_path)
         print(f"  已清空旧的 {CHROMA_DIR}/")
 
     total = len(chunks)
@@ -67,10 +79,6 @@ def main():
 
         done = min(i + BATCH_SIZE, total)
         print(f"  [{done}/{total}] 已嵌入")
-
-        if done < total:
-            print(f"  限速等待 {BATCH_PAUSE}s...")
-            time.sleep(BATCH_PAUSE)
 
     print(f"  向量库已保存到 {CHROMA_DIR}/，共 {vectorstore._collection.count()} 条向量")
     print("完成！现在可以运行 rag_persistent.py 来提问了。")

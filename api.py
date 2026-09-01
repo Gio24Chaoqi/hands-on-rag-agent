@@ -7,24 +7,39 @@ FastAPI RAG 服务：暴露 HTTP 接口，支持同步和流式（SSE）两种�
 """
 
 import json                          # 把 Python dict 转成 JSON 字符串，用于 SSE 格式化
+import os                            # 读取 Docker/本地环境变量
 import re                            # 正则表达式，用于从工具输出里提取来源信息
+from pathlib import Path             # 定位与 api.py 同目录的前端文件
+from uuid import uuid4               # 当调用方没传 session_id 时生成临时会话 ID
 from contextlib import asynccontextmanager  # 用来写 async with 形式的生命周期钩子
 
-from dotenv import load_dotenv       # 从 .env 文件读取环境变量（GOOGLE_API_KEY 等）
+from dotenv import load_dotenv       # 从 .env 文件读取环境变量
 from fastapi import FastAPI, HTTPException          # FastAPI 主框架 + HTTP 错误响应
 from fastapi.middleware.cors import CORSMiddleware  # 跨域中间件，允许浏览器前端访问
-from fastapi.responses import StreamingResponse     # 流式响应，用于 SSE
+from fastapi.responses import FileResponse, StreamingResponse  # 首页与 SSE 流式响应
+from langchain.agents import create_agent           # 创建会自主调用工具的 Agent
 from langchain_chroma import Chroma                 # ChromaDB 向量库的 LangChain 封装
 from langchain_core.messages import HumanMessage, ToolMessage  # 消息类型：用户消息、工具返回消息
 from langchain_core.tools import tool              # 把普通函数变成 Agent 可调用的工具
-from langchain_google_genai import ChatGoogleGenerativeAI, GoogleGenerativeAIEmbeddings  # Gemini LLM + 向量嵌入模型
-from langgraph.prebuilt import create_react_agent  # 创建 ReAct 风格的 Agent（会自己决定要不要调工具）
-from pydantic import BaseModel       # 数据校验，定义请求/响应的字段结构
+from langgraph.checkpoint.memory import InMemorySaver  # 按 session_id 保存会话消息
+from pydantic import BaseModel, Field  # 数据校验，定义请求/响应的字段结构
 
-load_dotenv()  # 加载 .env，把 GOOGLE_API_KEY 注入到环境变量里
+from model_provider import (
+    CHAT_MODEL,
+    EMBEDDING_MODEL,
+    RERANK_MODEL,
+    DashScopeReranker,
+    create_chat_model,
+    create_embeddings,
+)
 
-CHROMA_DIR = "chroma_db"  # 向量库存放目录
-TOP_K = 4                 # 每次检索返回最相关的 4 个文档片段
+load_dotenv()
+
+BASE_DIR = Path(__file__).resolve().parent
+CHROMA_DIR = os.getenv("CHROMA_DIR", str(BASE_DIR / "chroma_db_bailian"))
+INDEX_FILE = BASE_DIR / "index.html"
+RETRIEVAL_K = 12          # 第一阶段：向量检索尽量多召回一些候选
+RERANK_TOP_K = 4          # 第二阶段：reranker 精排后只保留 4 个片段
 
 _app_state: dict = {}  # 全局单例：存放 agent 和向量库数量，避免每次请求重新加载
 
@@ -38,22 +53,65 @@ def _parse_sources(tool_output: str) -> list[str]:
 
 
 def _extract_text(content) -> str:
-    # Gemini 有时返回 list[dict] 格式的 content，需要手动把 text 字段拼在一起
+    # 部分兼容接口会返回 list[dict] 格式的 content，需要手动拼接 text 字段
     if isinstance(content, list):
         return "".join(b.get("text", "") for b in content if isinstance(b, dict))
     return content or ""
 
 
-def _build_agent(retriever):
+def _select_ranked_docs(docs, ranked_ids: list[int], top_k: int):
+    """把 reranker 返回的 1-based ID 转成文档列表。
+
+    对越界、重复或漏掉的 ID 做容错，不让一次不完美的模型输出弄断检索。
+    """
+    selected = []
+    seen: set[int] = set()
+    for candidate_id in ranked_ids:
+        index = candidate_id - 1
+        if 0 <= index < len(docs) and index not in seen:
+            seen.add(index)
+            selected.append(docs[index])
+        if len(selected) == top_k:
+            return selected
+
+    # reranker 若少返了 ID，按原始向量相似度顺序补齐。
+    for index, doc in enumerate(docs):
+        if index not in seen:
+            selected.append(doc)
+        if len(selected) == top_k:
+            break
+    return selected
+
+
+async def _rerank(query: str, docs, reranker):
+    """用百炼 qwen3-rerank 对向量召回候选做专用语义重排。"""
+    if not docs:
+        return []
+
+    try:
+        ranked_ids = await reranker.arank_ids(
+            query=query,
+            documents=[doc.page_content for doc in docs],
+            top_n=RERANK_TOP_K,
+        )
+        return _select_ranked_docs(docs, ranked_ids, RERANK_TOP_K)
+    except Exception as exc:
+        # rerank 是增益层，失败时降级到原始向量排序，主问答仍可用。
+        print(f"rerank 失败，已回退到向量排序：{exc}")
+        return docs[:RERANK_TOP_K]
+
+
+def _build_agent(retriever, reranker, checkpointer):
     # 把 retriever 闭包进工具函数，避免用全局变量
     @tool
-    def search_course_notes(query: str) -> str:
+    async def search_course_notes(query: str) -> str:
         """
-        在深度学习课件向量库中搜索相关内容。
+        在数据服务课件向量库中搜索相关内容。
         当需要回答课程知识点、概念定义、算法细节时调用。
         query 应为简洁的中英文关键词或短句。
         """
-        docs = retriever.invoke(query)  # 用查询语句做向量相似度搜索，返回 TOP_K 个文档片段
+        candidates = await retriever.ainvoke(query)  # 第一阶段：向量召回 RETRIEVAL_K 个候选
+        docs = await _rerank(query, candidates, reranker)  # 第二阶段：语义精排取 Top-K
         if not docs:
             return "向量库中未找到相关内容。"
         parts = []
@@ -75,10 +133,15 @@ def _build_agent(retriever):
 
 回答用中文，条理清晰。"""
 
-    llm = ChatGoogleGenerativeAI(model="gemini-3.1-flash-lite", temperature=0.2)
+    llm = create_chat_model(temperature=0.2)
     # temperature=0.2：接近 0 表示回答更确定、不乱发挥；1.0 附近更有创意但容易编造
-    return create_react_agent(llm, [search_course_notes], prompt=system_prompt)
-    # create_react_agent：LangGraph 内置的 ReAct Agent
+    return create_agent(
+        llm,
+        [search_course_notes],
+        system_prompt=system_prompt,
+        checkpointer=checkpointer,
+    )
+    # create_agent：LangChain 当前的 Agent 入口
     # ReAct = Reasoning + Acting，LLM 自己判断：要不要调工具、调什么、调几次
 
 
@@ -86,19 +149,24 @@ def _build_agent(retriever):
 async def lifespan(app: FastAPI):
     # lifespan 是 FastAPI 的生命周期钩子：yield 前是启动逻辑，yield 后是关闭逻辑
     print("加载向量库...")
-    embeddings = GoogleGenerativeAIEmbeddings(model="gemini-embedding-001")  # 向量化模型，把文字转成数字向量
+    embeddings = create_embeddings()
     vectorstore = Chroma(persist_directory=CHROMA_DIR, embedding_function=embeddings)  # 从磁盘加载已有向量库
     count = vectorstore._collection.count()  # 获取向量库里存了多少条数据
 
-    retriever = vectorstore.as_retriever(search_kwargs={"k": TOP_K})  # 封装成 retriever 接口，固定每次返回 TOP_K 条
-    _app_state["agent"] = _build_agent(retriever)   # 构建 Agent，存入全局 state，整个服务只创建一次
+    retriever = vectorstore.as_retriever(search_kwargs={"k": RETRIEVAL_K})
+    reranker = DashScopeReranker()
+    checkpointer = InMemorySaver()  # 短期记忆：同一 session_id 共享上下文，重启服务后清空
+
+    _app_state["checkpointer"] = checkpointer
+    _app_state["agent"] = _build_agent(retriever, reranker, checkpointer)
     _app_state["doc_count"] = count
     print(f"就绪：{count} 条向量已加载")
     yield  # 服务在这里运行，收到 Ctrl+C 后继续往下执行关闭逻辑
+    await reranker.aclose()
     _app_state.clear()  # 清理 state，释放资源
 
 
-app = FastAPI(title="课程 RAG API", version="1.0", lifespan=lifespan)
+app = FastAPI(title="课程 RAG API", version="2.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -112,21 +180,64 @@ app.add_middleware(
 
 class ChatRequest(BaseModel):
     question: str  # 接收前端传来的问题字符串，FastAPI 自动做类型校验
+    session_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class ChatResponse(BaseModel):
     answer: str        # LLM 生成的最终回答
     used_rag: bool     # 是否触发了检索（True = Agent 调用了 search_course_notes）
     sources: list[str] # 检索命中的来源列表，如 ["Week5_REST.pdf 第3页"]
+    session_id: str    # 会话 ID，后续请求携带它才能读到之前的对话
+
+
+def _session_config(session_id: str) -> dict:
+    """LangGraph 用 thread_id 区分不同会话的记忆。"""
+    return {"configurable": {"thread_id": session_id}}
+
+
+def _friendly_model_error(exc: Exception) -> str:
+    """将模型 SDK 异常转换为可安全展示给用户的信息。"""
+    error_text = str(exc).lower()
+    if (
+        "invalidapi-key" in error_text
+        or "api_key_invalid" in error_text
+        or "invalid_api_key" in error_text
+        or "invalid token" in error_text
+    ):
+        return "百炼 API Key 无效，请检查 .env 中的 DASHSCOPE_API_KEY。"
+    if "model_not_found" in error_text or "model not exist" in error_text:
+        return "百炼模型不存在或尚未开通，请检查模型名称和业务空间。"
+    if "resource_exhausted" in error_text or "quota" in error_text:
+        return "百炼 API 额度或频率限制已触发，请稍后重试。"
+    if "timeout" in error_text or "connection" in error_text or "network" in error_text:
+        return "连接百炼 API 失败，请检查后端网络或百炼地域地址。"
+    return "模型服务请求失败，请查看后端日志获取详细原因。"
 
 
 # ---------- 路由 ----------
+
+@app.get("/", include_in_schema=False)
+async def home():
+    """由 FastAPI 直接托管前端，Docker 中只需暴露一个端口。"""
+    if not INDEX_FILE.exists():
+        raise HTTPException(status_code=404, detail="index.html 不存在")
+    return FileResponse(INDEX_FILE)
 
 @app.get("/health")
 async def health():
     if "agent" not in _app_state:
         raise HTTPException(status_code=503, detail="Agent 未就绪")
-    return {"status": "ok", "doc_count": _app_state["doc_count"]}
+    return {
+        "status": "ok",
+        "doc_count": _app_state["doc_count"],
+        "retrieval_k": RETRIEVAL_K,
+        "rerank_top_k": RERANK_TOP_K,
+        "provider": "aliyun-bailian",
+        "chat_model": CHAT_MODEL,
+        "embedding_model": EMBEDDING_MODEL,
+        "rerank_model": RERANK_MODEL,
+        "memory": "in_memory",
+    }
 
 
 @app.post("/chat", response_model=ChatResponse)
@@ -136,58 +247,76 @@ async def chat(req: ChatRequest):
     if not agent:
         raise HTTPException(status_code=503, detail="Agent 未就绪")
 
-    result = await agent.ainvoke({"messages": [HumanMessage(content=req.question)]})
+    session_id = req.session_id or str(uuid4())
+    try:
+        result = await agent.ainvoke(
+            {"messages": [HumanMessage(content=req.question)]},
+            config=_session_config(session_id),
+        )
+    except Exception as exc:
+        print(f"模型请求失败：{exc}")
+        raise HTTPException(status_code=502, detail=_friendly_model_error(exc)) from exc
     # ainvoke：异步运行 Agent，等待所有步骤（思考→检索→再思考→回答）全部完成
     messages = result["messages"]  # 取出完整的消息历史（包含用户消息、工具调用、工具结果、AI回答）
 
+    # checkpointer 返回的是整段会话；来源只统计本轮问题之后的工具消息。
+    last_human_index = max(
+        (i for i, message in enumerate(messages) if isinstance(message, HumanMessage)),
+        default=-1,
+    )
+    current_messages = messages[last_human_index + 1:]
+
     sources: list[str] = []
     seen: set[str] = set()
-    for m in messages:
+    for m in current_messages:
         if isinstance(m, ToolMessage):  # ToolMessage 是工具执行完后返回的消息，内容是检索结果文本
             for src in _parse_sources(m.content):
                 if src not in seen:    # 用 set 去重，同一个来源只记录一次
                     seen.add(src)
                     sources.append(src)
 
-    used_rag = bool(sources) or any(isinstance(m, ToolMessage) for m in messages)
+    used_rag = bool(sources) or any(isinstance(m, ToolMessage) for m in current_messages)
     answer = _extract_text(messages[-1].content)  # 最后一条消息就是 AI 的最终回答
-    return ChatResponse(answer=answer, used_rag=used_rag, sources=sources)
+    return ChatResponse(answer=answer, used_rag=used_rag, sources=sources, session_id=session_id)
 
 
-async def _sse_generator(question: str):
-    """产生 SSE 事件流：searching → sources → token → done。"""
+async def _sse_generator(question: str, session_id: str):
+    """产生 SSE 事件流：searching → sources → token → done/error。"""
     agent = _app_state["agent"]
 
-    async for event in agent.astream_events(
-        {"messages": [HumanMessage(content=question)]},
-        version="v2",  # LangGraph 事件流协议版本，v2 更细粒度
-    ):
-        kind = event["event"]       # 事件类型，如 "on_tool_start"、"on_chat_model_stream"
-        name = event.get("name", "") # 触发事件的组件名，如 "search_course_notes"
+    try:
+        async for event in agent.astream_events(
+            {"messages": [HumanMessage(content=question)]},
+            config=_session_config(session_id),
+            version="v2",  # LangGraph 事件流协议版本，v2 更细粒度
+        ):
+            kind = event["event"]       # 事件类型，如 "on_tool_start"、"on_chat_model_stream"
+            name = event.get("name", "") # 触发事件的组件名，如 "search_course_notes"
 
-        if kind == "on_tool_start" and name == "search_course_notes":
-            # Agent 刚决定要调用检索工具，此时把检索词推给前端显示"检索中..."
-            query = event["data"].get("input", {}).get("query", "")
-            yield _sse({"type": "searching", "query": query})
+            if kind == "on_tool_start" and name == "search_course_notes":
+                query = event["data"].get("input", {}).get("query", "")
+                yield _sse({"type": "searching", "query": query})
 
-        elif kind == "on_tool_end" and name == "search_course_notes":
-            # 检索完成，解析工具返回的文本，提取来源信息推给前端
-            raw = event["data"].get("output", "")
-            output = raw.content if hasattr(raw, "content") else str(raw)
-            # output 有时是 ToolMessage 对象，有时是字符串，统一转成字符串
-            sources = _parse_sources(output)
-            if sources:
-                yield _sse({"type": "sources", "sources": sources})
+            elif kind == "on_tool_end" and name == "search_course_notes":
+                raw = event["data"].get("output", "")
+                output = raw.content if hasattr(raw, "content") else str(raw)
+                sources = _parse_sources(output)
+                if sources:
+                    yield _sse({"type": "sources", "sources": sources})
 
-        elif kind == "on_chat_model_stream":
-            # LLM 每生成一小段文字就触发一次，把这个片段立即推给前端（实现打字机效果）
-            chunk = event["data"].get("chunk")
-            if chunk and hasattr(chunk, "content"):
-                text = _extract_text(chunk.content)
-                if text:
-                    yield _sse({"type": "token", "content": text})
+            elif kind == "on_chat_model_stream" and "reranker" not in event.get("tags", []):
+                chunk = event["data"].get("chunk")
+                if chunk and hasattr(chunk, "content"):
+                    text = _extract_text(chunk.content)
+                    if text:
+                        yield _sse({"type": "token", "content": text})
 
-    yield _sse({"type": "done"})  # 所有事件处理完，发送结束信号
+    except Exception as exc:
+        print(f"流式模型请求失败：{exc}")
+        yield _sse({"type": "error", "message": _friendly_model_error(exc)})
+        return
+
+    yield _sse({"type": "done", "session_id": session_id})
 
 
 def _sse(data: dict) -> str:
@@ -205,16 +334,27 @@ async def chat_stream(req: ChatRequest):
     - `searching`：Agent 正在检索，附带 query
     - `sources`：检索到的来源列表
     - `token`：LLM 生成的文字片段（逐字流式）
+    - `error`：模型服务失败，附带可读错误信息
     - `done`：流结束
     """
     if "agent" not in _app_state:
         raise HTTPException(status_code=503, detail="Agent 未就绪")
 
     return StreamingResponse(
-        _sse_generator(req.question),  # 传入异步生成器，FastAPI 会逐条 yield 发送
+        _sse_generator(req.question, req.session_id or str(uuid4())),
         media_type="text/event-stream", # 告诉浏览器这是 SSE 流，不要等响应结束再处理
         headers={
             "Cache-Control": "no-cache",      # 禁止缓存，每次都要实时数据
             "X-Accel-Buffering": "no",        # 关闭 Nginx 的缓冲，确保数据立即转发给客户端
         },
     )
+
+
+@app.delete("/sessions/{session_id}")
+async def clear_session(session_id: str):
+    """清除一个会话的短期记忆，用于前端的“新对话”。"""
+    checkpointer = _app_state.get("checkpointer")
+    if not checkpointer:
+        raise HTTPException(status_code=503, detail="记忆层未就绪")
+    await checkpointer.adelete_thread(session_id)
+    return {"status": "cleared", "session_id": session_id}

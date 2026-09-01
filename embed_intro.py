@@ -1,11 +1,11 @@
 import math
 from pathlib import Path
 from dotenv import load_dotenv
-from langchain_google_genai import GoogleGenerativeAIEmbeddings
+from model_provider import create_embeddings
 
 load_dotenv(dotenv_path=Path(__file__).parent / ".env")
 
-embeddings = GoogleGenerativeAIEmbeddings(model="gemini-embedding-001")
+embeddings = create_embeddings()
 
 # ---------- 1) 先看一眼 embedding 长什么样 ----------
 vec = embeddings.embed_query("流动比率")

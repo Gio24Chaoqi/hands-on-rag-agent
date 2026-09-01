@@ -6,17 +6,20 @@ RAG Agent：LLM 自己决定要不要检索、检索什么、检索几次。
   - 课件里没有的内容 → 明确告知，而不是硬凑
 """
 
+import os
+
 from dotenv import load_dotenv
 
-from langchain_google_genai import GoogleGenerativeAIEmbeddings, ChatGoogleGenerativeAI
+from langchain.agents import create_agent
 from langchain_chroma import Chroma
 from langchain_core.tools import tool
 from langchain_core.messages import HumanMessage
-from langgraph.prebuilt import create_react_agent
+
+from model_provider import create_chat_model, create_embeddings
 
 load_dotenv()
 
-CHROMA_DIR = "chroma_db"
+CHROMA_DIR = os.getenv("CHROMA_DIR", "chroma_db_bailian")
 TOP_K = 4
 
 # --- 全局状态（tool 里共享）---
@@ -64,13 +67,13 @@ def build_agent(retriever):
     global _retriever
     _retriever = retriever
 
-    llm = ChatGoogleGenerativeAI(model="gemini-3.1-flash-lite", temperature=0.2)
-    return create_react_agent(llm, [search_course_notes], prompt=SYSTEM_PROMPT)
+    llm = create_chat_model(temperature=0.2)
+    return create_agent(llm, [search_course_notes], system_prompt=SYSTEM_PROMPT)
 
 
 def main():
     print("加载向量库...")
-    embeddings = GoogleGenerativeAIEmbeddings(model="gemini-embedding-001")
+    embeddings = create_embeddings()
     vectorstore = Chroma(persist_directory=CHROMA_DIR, embedding_function=embeddings)
     retriever = vectorstore.as_retriever(search_kwargs={"k": TOP_K})
     print(f"  已加载 {vectorstore._collection.count()} 条向量\n")
