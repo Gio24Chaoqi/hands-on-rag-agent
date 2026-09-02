@@ -34,10 +34,16 @@ Day 5
 ├── 11. Docker 容器化（API + 前端 + 向量库挂载） Dockerfile / compose.yaml
 └── 12. 迁移到阿里云百炼（生成 + Embedding + 专用 Rerank） model_provider.py
 
+Day 6
+├── 13. SQLite 持久化记忆（跨重启恢复 + Docker 命名卷） api.py
+└── 14. 摘要 + 最近 Token 窗口（控制长对话上下文） api.py
+
+Day 7
+└── 15. 对话列表（完整历史 + 重命名 + 删除 + 移动端抽屉） conversation_store.py / index.html
+
 Coming soon
-├── 13. SQLite/Postgres 持久化记忆
-├── 14. LLM-as-Judge 评测
-└── 15. GitHub CI/CD
+├── 16. LLM-as-Judge 评测
+└── 17. GitHub CI/CD
 ```
 
 ---
@@ -114,6 +120,8 @@ docker compose --profile tools run --rm rag-indexer
 
 > `.env`、`docs/` 和 `chroma_db_bailian/` 都不会被打进镜像。Compose 在运行时注入 API Key，并把文档/向量库作为目录挂载。
 
+SQLite 会话记忆保存在 Docker 命名卷 `rag_memory` 中。`docker compose down` 会保留记忆；只有 `docker compose down -v` 才会删除该卷。
+
 如需更换宿主机端口，在 `.env` 中增加：
 
 ```dotenv
@@ -134,21 +142,25 @@ APP_PORT=8080
 | `build_vector_store.py` | `python build_vector_store.py` | 一次性建持久化向量库（先跑这个） |
 | `rag_persistent.py` | `python rag_persistent.py` | 从磁盘加载向量库，交互式问答，显示命中来源 |
 | `rag_agent.py` | `python rag_agent.py` | LangGraph Agent，LLM 自主决定要不要检索 |
-| `api.py` | `uvicorn api:app --reload` | FastAPI 服务，两阶段检索 + 会话记忆 + SSE 流式 |
-| `index.html` | 访问 `http://localhost:8000` | 聊天前端，保持 session_id，支持“新对话”清除记忆 |
+| `api.py` | `uvicorn api:app --reload` | FastAPI 服务，两阶段检索 + SQLite 持久记忆 + SSE 流式 |
+| `conversation_store.py` | 由 API 调用 | SQLite 会话标题与完整页面聊天记录存储层 |
+| `index.html` | 访问 `http://localhost:8000` | 聊天前端，支持左侧历史、重新打开、重命名和删除 |
 
 ---
 
 ## API 接口
 
-服务启动后（`uvicorn api:app --reload`）暴露四个端点：
+服务启动后（`uvicorn api:app --reload`）暴露以下端点：
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `GET` | `/health` | 健康检查，返回向量库条数 |
 | `POST` | `/chat` | 同步聊天，等回答生成完毕后一次性返回 |
 | `POST` | `/chat/stream` | 流式聊天（SSE），逐字推送 token |
-| `DELETE` | `/sessions/{session_id}` | 清除指定会话的短期记忆 |
+| `GET` | `/sessions` | 获取左侧会话列表 |
+| `GET` | `/sessions/{session_id}` | 获取完整页面聊天记录 |
+| `PATCH` | `/sessions/{session_id}` | 重命名会话 |
+| `DELETE` | `/sessions/{session_id}` | 删除会话记录和 Agent 记忆 |
 
 `POST` 请求传入同一个 `session_id` 即可延续上下文：
 
@@ -169,6 +181,7 @@ APP_PORT=8080
 | `sources` | 检索命中的来源 | `sources`：来源列表 |
 | `token` | LLM 生成的文字片段 | `content`：文本 |
 | `error` | 模型服务请求失败 | `message`：可读错误原因 |
+| `warning` | 回答成功但页面记录保存失败 | `message`：警告信息 |
 | `done` | 流结束 | `session_id`：本次会话 ID |
 
 ---
@@ -202,7 +215,11 @@ APP_PORT=8080
 
 **记忆层**
 
-LangGraph `InMemorySaver` 以 `session_id` 为隔离边界保存对话历史。同一 ID 可以追问，不同 ID 互不串话。它属于短期记忆，API 进程重启后会清空；生产环境可再换成 SQLite/Postgres checkpointer。
+LangGraph `AsyncSqliteSaver` 以 `session_id` 为隔离边界，把 Agent checkpoint 保存到 `memory_data/checkpoints.sqlite3`。同一 ID 可以跨服务重启继续追问，不同 ID 互不串话；只有明确执行“删除对话”才会从 SQLite 清除旧会话。SQLite 适合单机部署，多实例部署可再迁移到 Postgres checkpointer。
+
+长对话通过 `SummarizationMiddleware` 控制上下文：默认累计到约 24K Token 时，用 `qwen3.5-flash` 摘要较早消息并永久写回 checkpoint，同时保留最近约 8K Token 的原始消息。单次问题最多 8,000 字符，这些阈值都可在 `.env` 中覆盖。
+
+页面聊天记录由独立的 `conversation_messages` 表完整保存，不受摘要裁剪影响。新对话会保留旧历史；删除操作才会同时清除页面记录和对应的 Agent checkpoint。
 
 **SSE vs WebSocket**
 
@@ -228,7 +245,9 @@ fin-rag-dev/
 ├── README.md
 ├── docs/                   # 放你的 PDF（不提交）
 ├── chroma_db_bailian/      # 百炼 Embedding 向量库（自动生成，不提交）
+├── memory_data/            # SQLite 会话记忆（自动生成，不提交）
 ├── model_provider.py       # 百炼模型配置与客户端工厂
+├── conversation_store.py   # 会话标题与完整页面聊天记录
 ├── hello_llm.py
 ├── manual_rag.py
 ├── embed_intro.py
@@ -243,7 +262,9 @@ fin-rag-dev/
 ├── RAG_学习笔记_Day2.md
 ├── RAG_学习笔记_Day3.md
 ├── RAG_学习笔记_Day4.md
-└── RAG_学习笔记_Day5.md
+├── RAG_学习笔记_Day5.md
+├── RAG_学习笔记_Day6.md
+└── RAG_学习笔记_Day7.md
 ```
 
 ---
@@ -255,6 +276,8 @@ fin-rag-dev/
 - [Day 3 笔记](RAG_学习笔记_Day3.md)：FastAPI、SSE 流式接口、前端聊天页面、Markdown 渲染
 - [Day 4 笔记](RAG_学习笔记_Day4.md)：两阶段检索、专用 rerank、会话记忆、session_id
 - [Day 5 笔记](RAG_学习笔记_Day5.md)：Docker 容器化、百炼模型迁移、向量库重建、网络错误排查
+- [Day 6 笔记](RAG_学习笔记_Day6.md)：AsyncSqliteSaver、跨重启记忆、摘要压缩、最近 Token 窗口
+- [Day 7 笔记](RAG_学习笔记_Day7.md)：对话列表、完整历史、右键菜单、重命名与删除
 
 ---
 
@@ -263,6 +286,7 @@ fin-rag-dev/
 | 用途 | 模型 |
 |---|---|
 | 对话生成 | `qwen3.5-flash` |
+| 历史摘要 | `qwen3.5-flash`（可通过 `SUMMARY_MODEL` 单独覆盖） |
 | 候选重排 | `qwen3-rerank` |
 | 向量嵌入 | `text-embedding-v4`（1024 维） |
 

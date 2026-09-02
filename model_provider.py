@@ -15,6 +15,7 @@ BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
 CHAT_MODEL = os.getenv("CHAT_MODEL", "qwen3.5-flash")
+SUMMARY_MODEL = os.getenv("SUMMARY_MODEL", CHAT_MODEL)
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-v4")
 EMBEDDING_DIMENSIONS = int(os.getenv("EMBEDDING_DIMENSIONS", "1024"))
 RERANK_MODEL = os.getenv("RERANK_MODEL", "qwen3-rerank")
@@ -50,9 +51,12 @@ def dashscope_rerank_url() -> str:
     return f"{base_url[:-len(suffix)]}/compatible-api/v1/reranks"
 
 
-def create_chat_model(temperature: float = 0.2) -> ChatOpenAI:
+def create_chat_model(
+    temperature: float = 0.2,
+    model: str | None = None,
+) -> ChatOpenAI:
     return ChatOpenAI(
-        model=CHAT_MODEL,
+        model=model or CHAT_MODEL,
         api_key=dashscope_api_key(),
         base_url=dashscope_base_url(),
         temperature=temperature,

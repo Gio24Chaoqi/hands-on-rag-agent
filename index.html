@@ -26,7 +26,7 @@
       gap: 14px;
       flex-shrink: 0;
     }
-    header > div:first-child { flex: 1; }
+    header > div:first-of-type { flex: 1; }
     header h1 { font-size: 17px; font-weight: 600; letter-spacing: 0.3px; }
     #statusText { font-size: 12px; opacity: 0.55; margin-top: 2px; }
     #newChatBtn {
@@ -38,6 +38,180 @@
       cursor: pointer;
     }
     #newChatBtn:hover { background: rgba(255,255,255,0.17); }
+
+    #sidebarToggle {
+      display: none;
+      width: 34px;
+      height: 34px;
+      border: 1px solid rgba(255,255,255,0.2);
+      border-radius: 9px;
+      color: #fff;
+      background: rgba(255,255,255,0.1);
+      cursor: pointer;
+    }
+
+    /* ── Workspace / conversation sidebar ── */
+    #workspace {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      position: relative;
+    }
+    #sidebar {
+      width: 274px;
+      flex-shrink: 0;
+      background: #f8f9fb;
+      border-right: 1px solid #dde1e7;
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .sidebar-head {
+      padding: 14px 12px 10px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+    .sidebar-title {
+      flex: 1;
+      color: #555b66;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+    }
+    #sidebar #newChatBtn {
+      color: #1a1a2e;
+      background: #fff;
+      border-color: #d6dae1;
+      font-weight: 600;
+    }
+    #sidebar #newChatBtn:hover { background: #f0f1f4; }
+    #conversationList {
+      flex: 1;
+      overflow-y: auto;
+      padding: 2px 8px 14px;
+    }
+    .conversation-empty {
+      color: #9aa0aa;
+      font-size: 12px;
+      line-height: 1.7;
+      padding: 18px 12px;
+      text-align: center;
+    }
+    .conversation-item {
+      position: relative;
+      border-radius: 9px;
+      padding: 9px 34px 9px 10px;
+      margin: 2px 0;
+      cursor: pointer;
+      color: #333844;
+      user-select: none;
+    }
+    .conversation-item:hover { background: #e9ebef; }
+    .conversation-item.active { background: #dfe3ea; color: #151827; }
+    .conversation-name {
+      font-size: 13px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .conversation-meta { margin-top: 3px; color: #9298a2; font-size: 10.5px; }
+    .conversation-more {
+      position: absolute;
+      right: 6px;
+      top: 50%;
+      transform: translateY(-50%);
+      width: 26px;
+      height: 26px;
+      border: 0;
+      border-radius: 7px;
+      background: transparent;
+      color: #737984;
+      cursor: pointer;
+      opacity: 0;
+    }
+    .conversation-item:hover .conversation-more,
+    .conversation-item.active .conversation-more { opacity: 1; }
+    .conversation-more:hover { background: rgba(0,0,0,0.07); }
+    #mainPanel {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+    #sidebarBackdrop { display: none; }
+
+    /* ── Right-click menu ── */
+    #conversationMenu {
+      position: fixed;
+      z-index: 100;
+      width: 150px;
+      padding: 5px;
+      border-radius: 10px;
+      border: 1px solid #d9dde4;
+      background: #fff;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.16);
+    }
+    #conversationMenu[hidden] { display: none; }
+    .menu-item {
+      width: 100%;
+      border: 0;
+      border-radius: 7px;
+      background: transparent;
+      padding: 8px 10px;
+      text-align: left;
+      color: #30343b;
+      font: inherit;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    .menu-item:hover { background: #f0f2f5; }
+    .menu-item.danger { color: #c62828; }
+
+    /* ── Rename / delete dialog ── */
+    #actionDialog {
+      position: fixed;
+      z-index: 120;
+      inset: 0;
+      display: grid;
+      place-items: center;
+      padding: 20px;
+      background: rgba(18, 20, 28, 0.4);
+    }
+    #actionDialog[hidden] { display: none; }
+    .dialog-card {
+      width: min(390px, 100%);
+      border-radius: 14px;
+      background: #fff;
+      box-shadow: 0 18px 60px rgba(0,0,0,0.24);
+      padding: 20px;
+    }
+    .dialog-card h2 { font-size: 16px; color: #1e2230; margin-bottom: 8px; }
+    #dialogDescription { font-size: 13px; color: #6f7580; line-height: 1.6; }
+    #dialogInput {
+      width: 100%;
+      margin-top: 14px;
+      padding: 10px 12px;
+      border: 1.5px solid #cfd4dc;
+      border-radius: 9px;
+      outline: none;
+      font: inherit;
+      font-size: 14px;
+    }
+    #dialogInput:focus { border-color: #1a1a2e; }
+    .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
+    .dialog-button {
+      border: 1px solid #d4d8df;
+      border-radius: 9px;
+      background: #fff;
+      padding: 8px 15px;
+      color: #343944;
+      cursor: pointer;
+    }
+    .dialog-button.primary { border-color: #1a1a2e; background: #1a1a2e; color: #fff; }
+    .dialog-button.danger { border-color: #c62828; background: #c62828; color: #fff; }
 
     /* ── Chat area ── */
     #chat {
@@ -211,31 +385,95 @@
       line-height: 2;
     }
     .welcome strong { color: #6b7280; }
+
+    @media (max-width: 760px) {
+      header { height: 72px; padding: 10px 14px; }
+      #statusText {
+        max-width: calc(100vw - 82px);
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      #sidebarToggle { display: block; }
+      #sidebar {
+        position: fixed;
+        z-index: 50;
+        top: 72px;
+        bottom: 0;
+        left: 0;
+        transform: translateX(-100%);
+        transition: transform 0.2s ease;
+        box-shadow: 8px 0 24px rgba(0,0,0,0.12);
+      }
+      #workspace.sidebar-open #sidebar { transform: translateX(0); }
+      #workspace.sidebar-open #sidebarBackdrop {
+        display: block;
+        position: fixed;
+        z-index: 40;
+        inset: 72px 0 0;
+        background: rgba(0,0,0,0.28);
+      }
+      #chat { padding: 22px 14px; }
+      footer { padding: 12px 14px; }
+      .msg { max-width: 88%; }
+    }
   </style>
 </head>
 <body>
 
 <header>
+  <button id="sidebarToggle" type="button" aria-label="打开对话列表" onclick="toggleSidebar()">☰</button>
   <div>
     <h1>课程 RAG 助手</h1>
     <div id="statusText">连接中...</div>
   </div>
-  <button id="newChatBtn" onclick="newChat()">新对话</button>
 </header>
 
-<div id="chat">
-  <div class="welcome" id="welcome">
-    <strong>你好！有什么课程问题可以问我。</strong><br>
-    我会在课件中检索相关内容，再综合给出回答。
-  </div>
+<div id="workspace">
+  <aside id="sidebar">
+    <div class="sidebar-head">
+      <div class="sidebar-title">对话</div>
+      <button id="newChatBtn" type="button" onclick="newChat()">＋ 新对话</button>
+    </div>
+    <div id="conversationList">
+      <div class="conversation-empty">正在加载对话…</div>
+    </div>
+  </aside>
+  <div id="sidebarBackdrop" onclick="closeSidebar()"></div>
+
+  <main id="mainPanel">
+    <div id="chat">
+      <div class="welcome" id="welcome">
+        <strong>你好！有什么课程问题可以问我。</strong><br>
+        我会在课件中检索相关内容，再综合给出回答。
+      </div>
+    </div>
+
+    <footer>
+      <div class="input-row">
+        <textarea id="input" maxlength="8000" placeholder="输入问题，Enter 发送 · Shift+Enter 换行"></textarea>
+        <button id="sendBtn" onclick="send()">发送</button>
+      </div>
+    </footer>
+  </main>
 </div>
 
-<footer>
-  <div class="input-row">
-    <textarea id="input" placeholder="输入问题，Enter 发送 · Shift+Enter 换行"></textarea>
-    <button id="sendBtn" onclick="send()">发送</button>
+<div id="conversationMenu" hidden>
+  <button class="menu-item" type="button" onclick="renameSelectedConversation()">重命名</button>
+  <button class="menu-item danger" type="button" onclick="deleteSelectedConversation()">删除对话</button>
+</div>
+
+<div id="actionDialog" hidden onclick="handleDialogBackdrop(event)">
+  <div class="dialog-card" role="dialog" aria-modal="true" aria-labelledby="dialogTitle">
+    <h2 id="dialogTitle"></h2>
+    <p id="dialogDescription"></p>
+    <input id="dialogInput" maxlength="80" autocomplete="off" />
+    <div class="dialog-actions">
+      <button class="dialog-button" type="button" onclick="closeActionDialog()">取消</button>
+      <button class="dialog-button primary" id="dialogConfirmBtn" type="button" onclick="confirmActionDialog()">确定</button>
+    </div>
   </div>
-</footer>
+</div>
 
 <script>
 // 通过 FastAPI/Docker 访问时使用同源地址；直接双击 HTML 时仍兼容本地 API。
@@ -248,6 +486,10 @@ function createSessionId() {
 
 let sessionId = sessionStorage.getItem(SESSION_KEY) || createSessionId();
 sessionStorage.setItem(SESSION_KEY, sessionId);
+let conversations = [];
+let menuConversation = null;
+let dialogMode = null;
+let dialogConversation = null;
 
 // LLM 输出的列表项之间常有空行，marked 会判定为 loose 列表，把每个 <li> 的文字
 // 包进 <p>。<p> 带默认上下 margin，会让列表项间距偏大，这里用 DOM 把 <p> 拆开。
@@ -265,13 +507,21 @@ fetch(`${API}/health`)
   .then(r => r.json())
   .then(d => {
     document.getElementById('statusText').textContent =
-      `已加载 ${d.doc_count} 条向量 · 召回 ${d.retrieval_k} → 重排 ${d.rerank_top_k} · 记忆已开启`;
+      `已加载 ${d.doc_count} 条向量 · 召回 ${d.retrieval_k} → 重排 ${d.rerank_top_k} · ${d.memory === 'sqlite' ? 'SQLite 持久记忆' : '记忆已开启'} · 最近窗口 ${d.recent_window_tokens ?? '?'} tokens`;
   })
   .catch(() => { document.getElementById('statusText').textContent = '无法连接 API'; });
 
 const chatEl   = document.getElementById('chat');
 const inputEl  = document.getElementById('input');
 const sendBtn  = document.getElementById('sendBtn');
+const workspaceEl = document.getElementById('workspace');
+const conversationListEl = document.getElementById('conversationList');
+const conversationMenuEl = document.getElementById('conversationMenu');
+const actionDialogEl = document.getElementById('actionDialog');
+const dialogTitleEl = document.getElementById('dialogTitle');
+const dialogDescriptionEl = document.getElementById('dialogDescription');
+const dialogInputEl = document.getElementById('dialogInput');
+const dialogConfirmBtn = document.getElementById('dialogConfirmBtn');
 
 inputEl.addEventListener('keydown', e => {
   if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }
@@ -285,21 +535,260 @@ function scrollBottom() {
   chatEl.scrollTop = chatEl.scrollHeight;
 }
 
-async function newChat() {
-  const oldSessionId = sessionId;
+function toggleSidebar() {
+  workspaceEl.classList.toggle('sidebar-open');
+}
+
+function closeSidebar() {
+  workspaceEl.classList.remove('sidebar-open');
+}
+
+function hideConversationMenu() {
+  conversationMenuEl.hidden = true;
+}
+
+function formatConversationTime(value) {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return '';
+  const now = new Date();
+  if (date.toDateString() === now.toDateString()) {
+    return date.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+  }
+  return date.toLocaleDateString('zh-CN', { month: 'numeric', day: 'numeric' });
+}
+
+function renderConversationList() {
+  conversationListEl.innerHTML = '';
+  if (!conversations.length) {
+    conversationListEl.innerHTML = '<div class="conversation-empty">还没有历史对话。<br>发送第一条消息后会显示在这里。</div>';
+    return;
+  }
+
+  conversations.forEach(conversation => {
+    const item = document.createElement('div');
+    item.className = `conversation-item${conversation.session_id === sessionId ? ' active' : ''}`;
+    item.title = conversation.title;
+
+    const name = document.createElement('div');
+    name.className = 'conversation-name';
+    name.textContent = conversation.title;
+
+    const meta = document.createElement('div');
+    meta.className = 'conversation-meta';
+    meta.textContent = `${Math.floor(conversation.message_count / 2)} 轮 · ${formatConversationTime(conversation.updated_at)}`;
+
+    const more = document.createElement('button');
+    more.className = 'conversation-more';
+    more.type = 'button';
+    more.textContent = '•••';
+    more.setAttribute('aria-label', '会话操作');
+    more.addEventListener('click', event => {
+      event.stopPropagation();
+      const rect = more.getBoundingClientRect();
+      openConversationMenu(rect.right, rect.bottom, conversation);
+    });
+
+    item.append(name, meta, more);
+    item.addEventListener('click', () => openConversation(conversation.session_id));
+    item.addEventListener('contextmenu', event => {
+      event.preventDefault();
+      openConversationMenu(event.clientX, event.clientY, conversation);
+    });
+    conversationListEl.appendChild(item);
+  });
+}
+
+function openConversationMenu(x, y, conversation) {
+  menuConversation = conversation;
+  conversationMenuEl.hidden = false;
+  const width = conversationMenuEl.offsetWidth;
+  const height = conversationMenuEl.offsetHeight;
+  conversationMenuEl.style.left = `${Math.min(x, window.innerWidth - width - 8)}px`;
+  conversationMenuEl.style.top = `${Math.min(y, window.innerHeight - height - 8)}px`;
+}
+
+async function loadConversationList(loadCurrent = false) {
+  try {
+    const response = await fetch(`${API}/sessions`);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    conversations = await response.json();
+    renderConversationList();
+    if (loadCurrent && conversations.some(item => item.session_id === sessionId)) {
+      await openConversation(sessionId);
+    }
+  } catch {
+    conversationListEl.innerHTML = '<div class="conversation-empty">对话列表暂时无法加载。</div>';
+  }
+}
+
+function addStoredMessage(message) {
+  const msgDiv = document.createElement('div');
+  msgDiv.className = `msg ${message.role}`;
+
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble';
+  if (message.role === 'assistant') bubble.innerHTML = renderMd(message.content);
+  else bubble.textContent = message.content;
+  msgDiv.appendChild(bubble);
+
+  if (message.role === 'assistant' && message.sources?.length) {
+    const hint = document.createElement('div');
+    hint.className = 'hint';
+    hint.textContent = '来源：';
+    const sources = document.createElement('div');
+    sources.className = 'sources';
+    message.sources.forEach(source => {
+      const badge = document.createElement('span');
+      badge.className = 'badge';
+      badge.textContent = source;
+      sources.appendChild(badge);
+    });
+    msgDiv.append(hint, sources);
+  }
+  chatEl.appendChild(msgDiv);
+}
+
+async function openConversation(id) {
+  if (sendBtn.disabled) return;
+  hideConversationMenu();
+  try {
+    const response = await fetch(`${API}/sessions/${encodeURIComponent(id)}`);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    const conversation = await response.json();
+    sessionId = id;
+    sessionStorage.setItem(SESSION_KEY, sessionId);
+    chatEl.innerHTML = '';
+    conversation.messages.forEach(addStoredMessage);
+    if (!conversation.messages.length) {
+      chatEl.innerHTML = '<div class="welcome" id="welcome">这个对话还没有消息。</div>';
+    }
+    renderConversationList();
+    scrollBottom();
+    closeSidebar();
+    inputEl.focus();
+  } catch {
+    await loadConversationList();
+  }
+}
+
+function newChat() {
+  if (sendBtn.disabled) return;
   sessionId = createSessionId();
   sessionStorage.setItem(SESSION_KEY, sessionId);
   chatEl.innerHTML = `<div class="welcome" id="welcome">
     <strong>新对话已开始。</strong><br>
-    上一段对话的记忆已清除。
+    之前的对话已保留在左侧列表中。
   </div>`;
+  renderConversationList();
+  hideConversationMenu();
+  closeSidebar();
   inputEl.focus();
+}
+
+function renameSelectedConversation() {
+  const conversation = menuConversation;
+  hideConversationMenu();
+  if (!conversation) return;
+  dialogMode = 'rename';
+  dialogConversation = conversation;
+  dialogTitleEl.textContent = '重命名对话';
+  dialogDescriptionEl.textContent = '输入一个便于识别的新名称。';
+  dialogInputEl.hidden = false;
+  dialogInputEl.value = conversation.title;
+  dialogConfirmBtn.textContent = '保存';
+  dialogConfirmBtn.className = 'dialog-button primary';
+  actionDialogEl.hidden = false;
+  requestAnimationFrame(() => { dialogInputEl.focus(); dialogInputEl.select(); });
+}
+
+function deleteSelectedConversation() {
+  const conversation = menuConversation;
+  hideConversationMenu();
+  if (!conversation) return;
+  dialogMode = 'delete';
+  dialogConversation = conversation;
+  dialogTitleEl.textContent = '删除对话';
+  dialogDescriptionEl.textContent = `确定删除“${conversation.title}”吗？对话记录和对应记忆都会被永久删除。`;
+  dialogInputEl.hidden = true;
+  dialogConfirmBtn.textContent = '删除';
+  dialogConfirmBtn.className = 'dialog-button danger';
+  actionDialogEl.hidden = false;
+  dialogConfirmBtn.focus();
+}
+
+function closeActionDialog() {
+  actionDialogEl.hidden = true;
+  dialogMode = null;
+  dialogConversation = null;
+}
+
+function handleDialogBackdrop(event) {
+  if (event.target === actionDialogEl) closeActionDialog();
+}
+
+async function confirmActionDialog() {
+  const conversation = dialogConversation;
+  const mode = dialogMode;
+  if (!conversation || !mode) return;
+
+  if (mode === 'rename') {
+    const title = dialogInputEl.value.trim();
+    if (!title) {
+      dialogInputEl.focus();
+      return;
+    }
+    if (title === conversation.title) {
+      closeActionDialog();
+      return;
+    }
+    dialogConfirmBtn.disabled = true;
+    try {
+      const response = await fetch(`${API}/sessions/${encodeURIComponent(conversation.session_id)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title }),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      closeActionDialog();
+      await loadConversationList();
+    } catch {
+      dialogDescriptionEl.textContent = '重命名失败，请稍后再试。';
+    } finally {
+      dialogConfirmBtn.disabled = false;
+    }
+    return;
+  }
+
+  dialogConfirmBtn.disabled = true;
   try {
-    await fetch(`${API}/sessions/${encodeURIComponent(oldSessionId)}`, { method: 'DELETE' });
+    const response = await fetch(`${API}/sessions/${encodeURIComponent(conversation.session_id)}`, {
+      method: 'DELETE',
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    closeActionDialog();
+    if (conversation.session_id === sessionId) newChat();
+    await loadConversationList();
   } catch {
-    // 界面已切换到新 ID；即使服务端暂时断线，旧记忆也不会被新对话读取。
+    dialogDescriptionEl.textContent = '删除失败，请稍后再试。';
+  } finally {
+    dialogConfirmBtn.disabled = false;
   }
 }
+
+document.addEventListener('click', event => {
+  if (!conversationMenuEl.contains(event.target)) hideConversationMenu();
+});
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') {
+    hideConversationMenu();
+    closeActionDialog();
+    closeSidebar();
+  } else if (event.key === 'Enter' && !actionDialogEl.hidden && dialogMode === 'rename') {
+    event.preventDefault();
+    confirmActionDialog();
+  }
+});
+window.addEventListener('resize', hideConversationMenu);
 
 async function send() {
   const q = inputEl.value.trim();
@@ -340,6 +829,7 @@ async function send() {
   scrollBottom();
 
   let fullText = '';
+  const displayedSources = new Set();
 
   try {
     const res = await fetch(`${API}/chat/stream`, {
@@ -348,7 +838,14 @@ async function send() {
       body: JSON.stringify({ question: q, session_id: sessionId }),
     });
 
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    if (!res.ok) {
+      let message = `HTTP ${res.status}`;
+      try {
+        const payload = await res.json();
+        if (payload.detail) message = typeof payload.detail === 'string' ? payload.detail : message;
+      } catch {}
+      throw new Error(message);
+    }
 
     const reader  = res.body.getReader();
     const decoder = new TextDecoder();
@@ -374,7 +871,8 @@ async function send() {
         } else if (ev.type === 'sources') {
           hintEl.className = 'hint';
           hintEl.innerHTML  = '来源：';
-          sourcesEl.innerHTML = ev.sources.map(s => `<span class="badge">${esc(s)}</span>`).join('');
+          ev.sources.forEach(source => displayedSources.add(source));
+          sourcesEl.innerHTML = [...displayedSources].map(s => `<span class="badge">${esc(s)}</span>`).join('');
 
         } else if (ev.type === 'token') {
           fullText += ev.content;
@@ -386,6 +884,10 @@ async function send() {
           bubble.innerHTML = `<strong>请求失败</strong><br>${esc(ev.message)}`;
           cursor.remove();
           hintEl.remove();
+
+        } else if (ev.type === 'warning') {
+          hintEl.className = 'hint';
+          hintEl.textContent = ev.message;
 
         } else if (ev.type === 'done') {
           if (ev.session_id) {
@@ -402,9 +904,12 @@ async function send() {
     cursor.remove();
   }
 
+  await loadConversationList();
   sendBtn.disabled = false;
   inputEl.focus();
 }
+
+loadConversationList(true);
 </script>
 </body>
 </html>

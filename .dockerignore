@@ -9,6 +9,7 @@ __pycache__
 .pytest_cache
 *.py[cod]
 chroma_db*
+memory_data
 docs
 tests
 RAG_学习笔记_*.md

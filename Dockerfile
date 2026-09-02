@@ -3,7 +3,13 @@ FROM python:3.11-slim
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
-    CHROMA_DIR=/app/chroma_db_bailian
+    CHROMA_DIR=/app/chroma_db_bailian \
+    MEMORY_DB_PATH=/app/memory_data/checkpoints.sqlite3 \
+    LANGGRAPH_STRICT_MSGPACK=true \
+    MAX_QUESTION_CHARS=8000 \
+    SUMMARY_TRIGGER_TOKENS=24000 \
+    SUMMARY_KEEP_TOKENS=8000 \
+    SUMMARY_SOURCE_TOKENS=16000
 
 WORKDIR /app
 
@@ -12,11 +18,11 @@ COPY requirements.txt ./
 RUN pip install --upgrade pip && pip install -r requirements.txt
 
 # API 运行文件 + 可选的向量库重建脚本。
-COPY api.py index.html build_vector_store.py model_provider.py ./
+COPY api.py index.html build_vector_store.py model_provider.py conversation_store.py ./
 
 RUN addgroup --system app && \
     adduser --system --ingroup app app && \
-    mkdir -p /app/chroma_db_bailian /app/docs && \
+    mkdir -p /app/chroma_db_bailian /app/docs /app/memory_data && \
     chown -R app:app /app
 
 USER app

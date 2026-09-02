@@ -13,21 +13,27 @@ from pathlib import Path             # 定位与 api.py 同目录的前端文件
 from uuid import uuid4               # 当调用方没传 session_id 时生成临时会话 ID
 from contextlib import asynccontextmanager  # 用来写 async with 形式的生命周期钩子
 
+# 限制 checkpoint 反序列化范围，数据库文件被篡改时更安全。
+os.environ.setdefault("LANGGRAPH_STRICT_MSGPACK", "true")
+
 from dotenv import load_dotenv       # 从 .env 文件读取环境变量
 from fastapi import FastAPI, HTTPException          # FastAPI 主框架 + HTTP 错误响应
 from fastapi.middleware.cors import CORSMiddleware  # 跨域中间件，允许浏览器前端访问
 from fastapi.responses import FileResponse, StreamingResponse  # 首页与 SSE 流式响应
 from langchain.agents import create_agent           # 创建会自主调用工具的 Agent
+from langchain.agents.middleware import SummarizationMiddleware  # 摘要旧历史并保留最近窗口
 from langchain_chroma import Chroma                 # ChromaDB 向量库的 LangChain 封装
 from langchain_core.messages import HumanMessage, ToolMessage  # 消息类型：用户消息、工具返回消息
 from langchain_core.tools import tool              # 把普通函数变成 Agent 可调用的工具
-from langgraph.checkpoint.memory import InMemorySaver  # 按 session_id 保存会话消息
+from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver  # SQLite 持久化会话消息
 from pydantic import BaseModel, Field  # 数据校验，定义请求/响应的字段结构
 
+from conversation_store import ConversationStore
 from model_provider import (
     CHAT_MODEL,
     EMBEDDING_MODEL,
     RERANK_MODEL,
+    SUMMARY_MODEL,
     DashScopeReranker,
     create_chat_model,
     create_embeddings,
@@ -37,9 +43,42 @@ load_dotenv()
 
 BASE_DIR = Path(__file__).resolve().parent
 CHROMA_DIR = os.getenv("CHROMA_DIR", str(BASE_DIR / "chroma_db_bailian"))
+MEMORY_DB_PATH = os.getenv(
+    "MEMORY_DB_PATH",
+    str(BASE_DIR / "memory_data" / "checkpoints.sqlite3"),
+)
 INDEX_FILE = BASE_DIR / "index.html"
 RETRIEVAL_K = 12          # 第一阶段：向量检索尽量多召回一些候选
 RERANK_TOP_K = 4          # 第二阶段：reranker 精排后只保留 4 个片段
+MAX_QUESTION_CHARS = int(os.getenv("MAX_QUESTION_CHARS", "8000"))
+SUMMARY_TRIGGER_TOKENS = int(os.getenv("SUMMARY_TRIGGER_TOKENS", "24000"))
+SUMMARY_KEEP_TOKENS = int(os.getenv("SUMMARY_KEEP_TOKENS", "8000"))
+SUMMARY_SOURCE_TOKENS = int(os.getenv("SUMMARY_SOURCE_TOKENS", "16000"))
+
+if min(
+    MAX_QUESTION_CHARS,
+    SUMMARY_TRIGGER_TOKENS,
+    SUMMARY_KEEP_TOKENS,
+    SUMMARY_SOURCE_TOKENS,
+) <= 0:
+    raise RuntimeError("上下文长度配置必须是正整数。")
+if SUMMARY_KEEP_TOKENS >= SUMMARY_TRIGGER_TOKENS:
+    raise RuntimeError("SUMMARY_KEEP_TOKENS 必须小于 SUMMARY_TRIGGER_TOKENS。")
+
+SUMMARY_PROMPT = """你是对话记忆压缩器。请把下面的较早对话压缩成一份供后续回答使用的中文记忆。
+
+必须保留：
+- 用户明确提供的身份信息、偏好、约束和目标
+- 已经确认的事实、决定、定义和重要结论
+- 已完成的工作，以及仍待解决的问题
+- 与当前课程问答相关的关键上下文
+
+可以省略：寒暄、重复表达、无关细节和已经被后文纠正的旧信息。
+不要回答对话中的问题，不要添加对话中没有的信息。只输出简洁、结构清晰的摘要。
+
+需要压缩的历史：
+{messages}
+"""
 
 _app_state: dict = {}  # 全局单例：存放 agent 和向量库数量，避免每次请求重新加载
 
@@ -134,11 +173,21 @@ def _build_agent(retriever, reranker, checkpointer):
 回答用中文，条理清晰。"""
 
     llm = create_chat_model(temperature=0.2)
+    summary_llm = create_chat_model(temperature=0, model=SUMMARY_MODEL)
     # temperature=0.2：接近 0 表示回答更确定、不乱发挥；1.0 附近更有创意但容易编造
     return create_agent(
         llm,
         [search_course_notes],
         system_prompt=system_prompt,
+        middleware=[
+            SummarizationMiddleware(
+                model=summary_llm,
+                trigger=("tokens", SUMMARY_TRIGGER_TOKENS),
+                keep=("tokens", SUMMARY_KEEP_TOKENS),
+                summary_prompt=SUMMARY_PROMPT,
+                trim_tokens_to_summarize=SUMMARY_SOURCE_TOKENS,
+            )
+        ],
         checkpointer=checkpointer,
     )
     # create_agent：LangChain 当前的 Agent 入口
@@ -155,15 +204,26 @@ async def lifespan(app: FastAPI):
 
     retriever = vectorstore.as_retriever(search_kwargs={"k": RETRIEVAL_K})
     reranker = DashScopeReranker()
-    checkpointer = InMemorySaver()  # 短期记忆：同一 session_id 共享上下文，重启服务后清空
+    memory_path = Path(MEMORY_DB_PATH)
+    memory_path.parent.mkdir(parents=True, exist_ok=True)
 
-    _app_state["checkpointer"] = checkpointer
-    _app_state["agent"] = _build_agent(retriever, reranker, checkpointer)
-    _app_state["doc_count"] = count
-    print(f"就绪：{count} 条向量已加载")
-    yield  # 服务在这里运行，收到 Ctrl+C 后继续往下执行关闭逻辑
-    await reranker.aclose()
-    _app_state.clear()  # 清理 state，释放资源
+    # context manager 会在服务停止时关闭 SQLite 连接；setup() 预先创建表，
+    # 也保证第一次操作就是“删除会话”时不会遇到表不存在。
+    conversation_store = ConversationStore(memory_path)
+    await conversation_store.open()
+    try:
+        async with AsyncSqliteSaver.from_conn_string(str(memory_path)) as checkpointer:
+            await checkpointer.setup()
+            _app_state["checkpointer"] = checkpointer
+            _app_state["conversation_store"] = conversation_store
+            _app_state["agent"] = _build_agent(retriever, reranker, checkpointer)
+            _app_state["doc_count"] = count
+            print(f"就绪：{count} 条向量已加载，记忆库 {memory_path}")
+            yield  # 服务在这里运行，收到 Ctrl+C 后继续往下执行关闭逻辑
+    finally:
+        await conversation_store.close()
+        await reranker.aclose()
+        _app_state.clear()  # 清理 state，释放资源
 
 
 app = FastAPI(title="课程 RAG API", version="2.0", lifespan=lifespan)
@@ -179,7 +239,7 @@ app.add_middleware(
 # ---------- 请求 / 响应模型 ----------
 
 class ChatRequest(BaseModel):
-    question: str  # 接收前端传来的问题字符串，FastAPI 自动做类型校验
+    question: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
     session_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
@@ -190,9 +250,57 @@ class ChatResponse(BaseModel):
     session_id: str    # 会话 ID，后续请求携带它才能读到之前的对话
 
 
+class RenameSessionRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+
+
+class ConversationSummary(BaseModel):
+    session_id: str
+    title: str
+    created_at: str
+    updated_at: str
+    message_count: int
+
+
+class StoredChatMessage(BaseModel):
+    id: int
+    role: str
+    content: str
+    used_rag: bool
+    sources: list[str]
+    created_at: str
+
+
+class ConversationDetail(BaseModel):
+    session_id: str
+    title: str
+    created_at: str
+    updated_at: str
+    messages: list[StoredChatMessage]
+
+
 def _session_config(session_id: str) -> dict:
     """LangGraph 用 thread_id 区分不同会话的记忆。"""
     return {"configurable": {"thread_id": session_id}}
+
+
+async def _record_exchange(
+    session_id: str,
+    question: str,
+    answer: str,
+    used_rag: bool,
+    sources: list[str],
+) -> bool:
+    """保存页面聊天记录；失败不影响已经生成好的模型回答。"""
+    store: ConversationStore | None = _app_state.get("conversation_store")
+    if store is None:
+        return False
+    try:
+        await store.append_exchange(session_id, question, answer, used_rag, sources)
+        return True
+    except Exception as exc:
+        print(f"保存会话记录失败：{exc}")
+        return False
 
 
 def _friendly_model_error(exc: Exception) -> str:
@@ -234,9 +342,15 @@ async def health():
         "rerank_top_k": RERANK_TOP_K,
         "provider": "aliyun-bailian",
         "chat_model": CHAT_MODEL,
+        "summary_model": SUMMARY_MODEL,
         "embedding_model": EMBEDDING_MODEL,
         "rerank_model": RERANK_MODEL,
-        "memory": "in_memory",
+        "memory": "sqlite",
+        "memory_db": Path(MEMORY_DB_PATH).name,
+        "context_strategy": "summary_recent_window",
+        "summary_trigger_tokens": SUMMARY_TRIGGER_TOKENS,
+        "recent_window_tokens": SUMMARY_KEEP_TOKENS,
+        "max_question_chars": MAX_QUESTION_CHARS,
     }
 
 
@@ -277,12 +391,17 @@ async def chat(req: ChatRequest):
 
     used_rag = bool(sources) or any(isinstance(m, ToolMessage) for m in current_messages)
     answer = _extract_text(messages[-1].content)  # 最后一条消息就是 AI 的最终回答
+    await _record_exchange(session_id, req.question, answer, used_rag, sources)
     return ChatResponse(answer=answer, used_rag=used_rag, sources=sources, session_id=session_id)
 
 
 async def _sse_generator(question: str, session_id: str):
     """产生 SSE 事件流：searching → sources → token → done/error。"""
     agent = _app_state["agent"]
+    answer_parts: list[str] = []
+    collected_sources: list[str] = []
+    seen_sources: set[str] = set()
+    used_rag = False
 
     try:
         async for event in agent.astream_events(
@@ -294,6 +413,7 @@ async def _sse_generator(question: str, session_id: str):
             name = event.get("name", "") # 触发事件的组件名，如 "search_course_notes"
 
             if kind == "on_tool_start" and name == "search_course_notes":
+                used_rag = True
                 query = event["data"].get("input", {}).get("query", "")
                 yield _sse({"type": "searching", "query": query})
 
@@ -301,14 +421,23 @@ async def _sse_generator(question: str, session_id: str):
                 raw = event["data"].get("output", "")
                 output = raw.content if hasattr(raw, "content") else str(raw)
                 sources = _parse_sources(output)
+                for source in sources:
+                    if source not in seen_sources:
+                        seen_sources.add(source)
+                        collected_sources.append(source)
                 if sources:
                     yield _sse({"type": "sources", "sources": sources})
 
-            elif kind == "on_chat_model_stream" and "reranker" not in event.get("tags", []):
+            elif (
+                kind == "on_chat_model_stream"
+                and "reranker" not in event.get("tags", [])
+                and event.get("metadata", {}).get("lc_source") != "summarization"
+            ):
                 chunk = event["data"].get("chunk")
                 if chunk and hasattr(chunk, "content"):
                     text = _extract_text(chunk.content)
                     if text:
+                        answer_parts.append(text)
                         yield _sse({"type": "token", "content": text})
 
     except Exception as exc:
@@ -316,6 +445,15 @@ async def _sse_generator(question: str, session_id: str):
         yield _sse({"type": "error", "message": _friendly_model_error(exc)})
         return
 
+    saved = await _record_exchange(
+        session_id,
+        question,
+        "".join(answer_parts),
+        used_rag,
+        collected_sources,
+    )
+    if not saved:
+        yield _sse({"type": "warning", "message": "回答已生成，但会话记录保存失败。"})
     yield _sse({"type": "done", "session_id": session_id})
 
 
@@ -335,6 +473,7 @@ async def chat_stream(req: ChatRequest):
     - `sources`：检索到的来源列表
     - `token`：LLM 生成的文字片段（逐字流式）
     - `error`：模型服务失败，附带可读错误信息
+    - `warning`：回答成功，但页面聊天记录保存失败
     - `done`：流结束
     """
     if "agent" not in _app_state:
@@ -350,11 +489,53 @@ async def chat_stream(req: ChatRequest):
     )
 
 
+@app.get("/sessions", response_model=list[ConversationSummary])
+async def list_sessions():
+    """按最近更新时间返回左侧栏会话列表。"""
+    store: ConversationStore | None = _app_state.get("conversation_store")
+    if store is None:
+        raise HTTPException(status_code=503, detail="会话记录层未就绪")
+    return await store.list_conversations()
+
+
+@app.get("/sessions/{session_id}", response_model=ConversationDetail)
+async def get_session(session_id: str):
+    """加载一个会话的完整页面聊天记录。"""
+    store: ConversationStore | None = _app_state.get("conversation_store")
+    if store is None:
+        raise HTTPException(status_code=503, detail="会话记录层未就绪")
+    conversation = await store.get_conversation(session_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    return conversation
+
+
+@app.patch("/sessions/{session_id}", response_model=ConversationSummary)
+async def rename_session(session_id: str, req: RenameSessionRequest):
+    """重命名左侧栏中的会话。"""
+    store: ConversationStore | None = _app_state.get("conversation_store")
+    if store is None:
+        raise HTTPException(status_code=503, detail="会话记录层未就绪")
+    try:
+        renamed = await store.rename_conversation(session_id, req.title)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    if not renamed:
+        raise HTTPException(status_code=404, detail="会话不存在")
+    conversation = await store.get_conversation(session_id)
+    return {
+        **{key: conversation[key] for key in ("session_id", "title", "created_at", "updated_at")},
+        "message_count": len(conversation["messages"]),
+    }
+
+
 @app.delete("/sessions/{session_id}")
 async def clear_session(session_id: str):
-    """清除一个会话的短期记忆，用于前端的“新对话”。"""
+    """同时删除 LangGraph 记忆、会话标题和完整页面聊天记录。"""
     checkpointer = _app_state.get("checkpointer")
-    if not checkpointer:
+    store: ConversationStore | None = _app_state.get("conversation_store")
+    if not checkpointer or store is None:
         raise HTTPException(status_code=503, detail="记忆层未就绪")
     await checkpointer.adelete_thread(session_id)
+    await store.delete_conversation(session_id)
     return {"status": "cleared", "session_id": session_id}

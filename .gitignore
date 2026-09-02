@@ -4,6 +4,9 @@
 # 向量库（可以用 build_vector_store.py 重建，不需要版本管理）
 chroma_db*/
 
+# SQLite 会话记忆（运行时数据，不提交）
+memory_data/
+
 # 课件文件夹（体积大、版权问题，仅保留目录占位符）
 docs/*
 !docs/.gitkeep

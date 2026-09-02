@@ -9,8 +9,15 @@ x-rag-common: &rag-common
   environment:
     CHROMA_DIR: /app/chroma_db_bailian
     DOCS_DIR: /app/docs
+    MEMORY_DB_PATH: /app/memory_data/checkpoints.sqlite3
+    LANGGRAPH_STRICT_MSGPACK: "true"
+    MAX_QUESTION_CHARS: ${MAX_QUESTION_CHARS:-8000}
+    SUMMARY_TRIGGER_TOKENS: ${SUMMARY_TRIGGER_TOKENS:-24000}
+    SUMMARY_KEEP_TOKENS: ${SUMMARY_KEEP_TOKENS:-8000}
+    SUMMARY_SOURCE_TOKENS: ${SUMMARY_SOURCE_TOKENS:-16000}
   volumes:
     - ./chroma_db_bailian:/app/chroma_db_bailian
+    - rag_memory:/app/memory_data
   init: true
 
 services:
@@ -30,3 +37,6 @@ services:
       - ./chroma_db_bailian:/app/chroma_db_bailian
       - ./docs:/app/docs:ro
     restart: "no"
+
+volumes:
+  rag_memory:
