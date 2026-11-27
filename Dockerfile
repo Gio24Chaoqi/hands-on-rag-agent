@@ -19,6 +19,7 @@ RUN pip install --upgrade pip && pip install -r requirements.txt
 
 # API 运行文件 + 可选的向量库重建脚本。
 COPY api.py index.html build_vector_store.py model_provider.py conversation_store.py ./
+COPY skills/course-notes-search/SKILL.md ./skills/course-notes-search/SKILL.md
 
 RUN addgroup --system app && \
     adduser --system --ingroup app app && \

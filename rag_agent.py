@@ -7,6 +7,7 @@ RAG Agent：LLM 自己决定要不要检索、检索什么、检索几次。
 """
 
 import os
+from pathlib import Path
 
 from dotenv import load_dotenv
 
@@ -51,16 +52,7 @@ def search_course_notes(query: str) -> str:
     return format_docs(docs)
 
 
-SYSTEM_PROMPT = """你是一个数据服务课程的智能学习助手。
-
-你有一个工具 `search_course_notes`，可以在课件向量库中检索内容。
-使用原则：
-- 涉及课程知识点时，先调用工具检索，再综合回答
-- 可以用不同关键词多次调用，以获取更全面的信息
-- 如果检索结果不足以回答，诚实说明，不要编造
-- 与课程无关的日常问题（打招呼、聊天等）直接回答，无需检索
-
-回答用中文，条理清晰。"""
+SKILL_PATH = Path(__file__).resolve().parent / "skills" / "course-notes-search" / "SKILL.md"
 
 
 def build_agent(retriever):
@@ -68,7 +60,8 @@ def build_agent(retriever):
     _retriever = retriever
 
     llm = create_chat_model(temperature=0.2)
-    return create_agent(llm, [search_course_notes], system_prompt=SYSTEM_PROMPT)
+    system_prompt = SKILL_PATH.read_text(encoding="utf-8").split("---\n", 2)[2].strip()
+    return create_agent(llm, [search_course_notes], system_prompt=system_prompt)
 
 
 def main():

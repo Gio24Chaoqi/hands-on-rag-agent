@@ -140,6 +140,9 @@ async def _rerank(query: str, docs, reranker):
         return docs[:RERANK_TOP_K]
 
 
+SKILL_PATH = Path(__file__).resolve().parent / "skills" / "course-notes-search" / "SKILL.md"
+
+
 def _build_agent(retriever, reranker, checkpointer):
     # 把 retriever 闭包进工具函数，避免用全局变量
     @tool
@@ -161,16 +164,7 @@ def _build_agent(retriever, reranker, checkpointer):
             parts.append(f"[{i}] {src} 第{page}页\n{doc.page_content}")
         return "\n\n".join(parts)  # 把多个片段拼成一整段文字返回给 LLM
 
-    system_prompt = """你是一个数据服务课程的智能学习助手。
-
-你有一个工具 `search_course_notes`，可以在课件向量库中检索内容。
-使用原则：
-- 涉及课程知识点时，先调用工具检索，再综合回答
-- 可以用不同关键词多次调用，以获取更全面的信息
-- 如果检索结果不足以回答，诚实说明，不要编造
-- 与课程无关的日常问题（打招呼、聊天等）直接回答，无需检索
-
-回答用中文，条理清晰。"""
+    system_prompt = SKILL_PATH.read_text(encoding="utf-8").split("---\n", 2)[2].strip()
 
     llm = create_chat_model(temperature=0.2)
     summary_llm = create_chat_model(temperature=0, model=SUMMARY_MODEL)
