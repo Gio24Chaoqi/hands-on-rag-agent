@@ -6,12 +6,14 @@ FastAPI RAG 服务：暴露 HTTP 接口，支持同步和流式（SSE）两种�
 文档：http://localhost:8000/docs
 """
 
+import asyncio
 import json                          # 把 Python dict 转成 JSON 字符串，用于 SSE 格式化
 import os                            # 读取 Docker/本地环境变量
-import re                            # 正则表达式，用于从工具输出里提取来源信息
+from collections.abc import Callable
 from pathlib import Path             # 定位与 api.py 同目录的前端文件
 from uuid import uuid4               # 当调用方没传 session_id 时生成临时会话 ID
-from contextlib import asynccontextmanager  # 用来写 async with 形式的生命周期钩子
+from weakref import WeakValueDictionary
+from contextlib import asynccontextmanager, suppress
 
 # 限制 checkpoint 反序列化范围，数据库文件被篡改时更安全。
 os.environ.setdefault("LANGGRAPH_STRICT_MSGPACK", "true")
@@ -21,14 +23,19 @@ from fastapi import FastAPI, HTTPException          # FastAPI 主框架 + HTTP �
 from fastapi.middleware.cors import CORSMiddleware  # 跨域中间件，允许浏览器前端访问
 from fastapi.responses import FileResponse, StreamingResponse  # 首页与 SSE 流式响应
 from langchain.agents import create_agent           # 创建会自主调用工具的 Agent
-from langchain.agents.middleware import SummarizationMiddleware  # 摘要旧历史并保留最近窗口
+from langchain.agents.middleware import SummarizationMiddleware, after_agent
 from langchain_chroma import Chroma                 # ChromaDB 向量库的 LangChain 封装
-from langchain_core.messages import HumanMessage, ToolMessage  # 消息类型：用户消息、工具返回消息
-from langchain_core.tools import tool              # 把普通函数变成 Agent 可调用的工具
+from langchain_core.messages import AIMessage, AIMessageChunk, HumanMessage, RemoveMessage
+from langchain.tools import ToolRuntime, tool
 from langgraph.checkpoint.sqlite.aio import AsyncSqliteSaver  # SQLite 持久化会话消息
-from pydantic import BaseModel, Field  # 数据校验，定义请求/响应的字段结构
+from pydantic import BaseModel, Field, model_validator
 
-from conversation_store import ConversationStore
+from conversation_store import ConversationStore, StudyConflict
+from course_study import (
+    ASK_QUIZ_TOPIC, CourseTurn, Evidence, Grade, StudyState, StudyUpdate, Submission,
+    ask_quiz_topic, grade_result, is_topicless_quiz_request, lesson_result, load_skill,
+    logger as study_logger, publish_course_result,
+)
 from model_provider import (
     CHAT_MODEL,
     EMBEDDING_MODEL,
@@ -81,14 +88,10 @@ SUMMARY_PROMPT = """你是对话记忆压缩器。请把下面的较早对话压
 """
 
 _app_state: dict = {}  # 全局单例：存放 agent 和向量库数量，避免每次请求重新加载
+_session_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
-# 匹配工具返回文本里的来源标记，格式如 "[1] Week5_REST.pdf 第3页"
-SOURCE_PATTERN = re.compile(r"^\[(\d+)\]\s+(.+?第.+?页)", re.MULTILINE)
-
-
-def _parse_sources(tool_output: str) -> list[str]:
-    # 用正则找出所有 "[N] 文件名 第N页" 格式的来源，返回去重后的列表
-    return [m.group(2).strip() for m in SOURCE_PATTERN.finditer(tool_output)]
+def _session_lock(session_id: str) -> asyncio.Lock:
+    return _session_locks.setdefault(session_id, asyncio.Lock())
 
 
 def _extract_text(content) -> str:
@@ -141,28 +144,71 @@ async def _rerank(query: str, docs, reranker):
 
 
 SKILL_PATH = Path(__file__).resolve().parent / "skills" / "course-notes-search" / "SKILL.md"
+STUDY_PROMPT = """
+- course-explain：用户要求按课件讲解、比较概念或为明确的主题出题时，用于讲解和练习。
+- quiz-review：仅在收到本轮程序判错通知时，用于复习实际答错的题目。
+出题前先从本轮请求或同一会话的上文确定主题。刚回答过一个清楚的课件知识点时，“帮我出一道练习题”这类承接请求直接沿用该知识点，即使用户没有重复名称。找不到明确主题时，先调用 ask_quiz_topic，之后结束本轮。题型、难度、题数均不算主题。
+如果程序提示正在等待出题知识点，用户只回复一个知识点或章节即表示要按它出题，沿用之前明确提出的题数等要求。如果用户改问其他问题，按新问题回答。只要求出题时直接提交题目，省略长篇讲解。
+满足条件时先调用 load_skill(name)，再按它返回的说明操作。
+已加载学习技能后，通过 publish_course_result 提交学习结果，结束时不要在直接回复中重复结果或题目。
+普通课件问答继续使用 search_course_notes 并直接回答。
+"""
+
+
+@after_agent
+async def keep_public_study_memory(state, runtime):
+    turn: CourseTurn = runtime.context
+    if not turn.loaded and not turn.review_question and not turn.needs_quiz_topic:
+        return None
+    messages = state["messages"]
+    last_human = max(i for i, message in enumerate(messages) if isinstance(message, HumanMessage))
+    draft = turn.draft
+    summary = ASK_QUIZ_TOPIC if turn.needs_quiz_topic else (
+        draft.explanation if draft and draft.explanation else "本轮已更新学习进度。"
+    )
+    return {
+        "messages": [
+            *(RemoveMessage(id=message.id) for message in messages[last_human + 1:]),
+            AIMessage(content=summary),
+        ],
+    }
 
 
 def _build_agent(retriever, reranker, checkpointer):
     # 把 retriever 闭包进工具函数，避免用全局变量
     @tool
-    async def search_course_notes(query: str) -> str:
+    async def search_course_notes(query: str, runtime: ToolRuntime[CourseTurn]) -> str:
         """
         在数据服务课件向量库中搜索相关内容。
         当需要回答课程知识点、概念定义、算法细节时调用。
         query 应为简洁的中英文关键词或短句。
         """
+        turn = runtime.context
+        if turn.needs_quiz_topic:
+            return "请等用户指定出题知识点。"
+        event = {"type": "searching"}
+        if not turn.loaded and not turn.review_question:
+            event["query"] = query
+        turn.emit(event)
         candidates = await retriever.ainvoke(query)  # 第一阶段：向量召回 RETRIEVAL_K 个候选
         docs = await _rerank(query, candidates, reranker)  # 第二阶段：语义精排取 Top-K
-        if not docs:
-            return "向量库中未找到相关内容。"
         parts = []
-        for i, doc in enumerate(docs, 1):
-            # 只取文件名部分，去掉前面的路径（兼容 Windows 和 Linux 路径分隔符）
-            src = doc.metadata.get("source", "未知").split("\\")[-1].split("/")[-1]
-            page = doc.metadata.get("page", "?")
-            parts.append(f"[{i}] {src} 第{page}页\n{doc.page_content}")
-        return "\n\n".join(parts)  # 把多个片段拼成一整段文字返回给 LLM
+        sources = []
+        for doc in docs:
+            src = str(doc.metadata.get("source") or "").replace("\\", "/").split("/")[-1]
+            page = doc.metadata.get("page")
+            index = len(turn.evidence) + 1
+            if src and type(page) is int and page >= 0:
+                # PyPDFDirectoryLoader 的 page 从 0 开始，引用用 PDF 阅读器的一基页码。
+                source = f"{src} 第{page + 1}页"
+                turn.evidence[index] = Evidence(source=source, text=doc.page_content)
+                sources.append(source)
+            else:
+                source = f"{src or '未知文件'}（页码未知）"
+                turn.evidence[index] = None
+            parts.append(f"[{index}] {source}\n{doc.page_content}")
+        turn.searches.append({"query": query, "sources": list(dict.fromkeys(sources))})
+        return "\n\n".join(parts) or "向量库中未找到相关内容。"
 
     system_prompt = SKILL_PATH.read_text(encoding="utf-8").split("---\n", 2)[2].strip()
 
@@ -171,9 +217,11 @@ def _build_agent(retriever, reranker, checkpointer):
     # temperature=0.2：接近 0 表示回答更确定、不乱发挥；1.0 附近更有创意但容易编造
     return create_agent(
         llm,
-        [search_course_notes],
-        system_prompt=system_prompt,
+        [search_course_notes, load_skill, publish_course_result, ask_quiz_topic],
+        system_prompt=system_prompt + "\n" + STUDY_PROMPT,
+        context_schema=CourseTurn,
         middleware=[
+            keep_public_study_memory,
             SummarizationMiddleware(
                 model=summary_llm,
                 trigger=("tokens", SUMMARY_TRIGGER_TOKENS),
@@ -233,8 +281,17 @@ app.add_middleware(
 # ---------- 请求 / 响应模型 ----------
 
 class ChatRequest(BaseModel):
-    question: str = Field(min_length=1, max_length=MAX_QUESTION_CHARS)
+    question: str | None = Field(default=None, min_length=1, max_length=MAX_QUESTION_CHARS)
     session_id: str | None = Field(default=None, min_length=1, max_length=128)
+    quiz_answer: Submission | None = None
+
+    @model_validator(mode="after")
+    def validate_input(self):
+        if (self.question is None) == (self.quiz_answer is None):
+            raise ValueError("请提供 question 或 quiz_answer。")
+        if self.quiz_answer and not self.session_id:
+            raise ValueError("提交选项时需要 session_id。")
+        return self
 
 
 class ChatResponse(BaseModel):
@@ -242,6 +299,7 @@ class ChatResponse(BaseModel):
     used_rag: bool     # 是否触发了检索（True = Agent 调用了 search_course_notes）
     sources: list[str] # 检索命中的来源列表，如 ["Week5_REST.pdf 第3页"]
     session_id: str    # 会话 ID，后续请求携带它才能读到之前的对话
+    study: StudyUpdate | None = None
 
 
 class RenameSessionRequest(BaseModel):
@@ -263,6 +321,7 @@ class StoredChatMessage(BaseModel):
     used_rag: bool
     sources: list[str]
     created_at: str
+    study: StudyUpdate | None = None
 
 
 class ConversationDetail(BaseModel):
@@ -278,23 +337,122 @@ def _session_config(session_id: str) -> dict:
     return {"configurable": {"thread_id": session_id}}
 
 
-async def _record_exchange(
+async def _run_turn(
+    req: ChatRequest,
     session_id: str,
-    question: str,
-    answer: str,
-    used_rag: bool,
-    sources: list[str],
-) -> bool:
-    """保存页面聊天记录；失败不影响已经生成好的模型回答。"""
-    store: ConversationStore | None = _app_state.get("conversation_store")
-    if store is None:
-        return False
-    try:
-        await store.append_exchange(session_id, question, answer, used_rag, sources)
-        return True
-    except Exception as exc:
-        print(f"保存会话记录失败：{exc}")
-        return False
+    emit: Callable[[dict], None],
+    emit_token: Callable[[str], None] | None = None,
+) -> tuple[ChatResponse, bool]:
+    agent = _app_state["agent"]
+    store: ConversationStore = _app_state["conversation_store"]
+    async with _session_lock(session_id):
+        version, raw_state = await store.get_study(session_id)
+        state = StudyState.model_validate(raw_state)
+        question = state.current
+        grade = None
+        if req.quiz_answer:
+            if question is None or question.id != req.quiz_answer.question_id:
+                raise HTTPException(status_code=409, detail="这道题已提交或不再待答，请刷新会话。")
+            selected = req.quiz_answer.option
+            grade = Grade(
+                question_id=question.id, number=question.number, selected=selected,
+                correct=question.correct, is_correct=selected == question.correct,
+            )
+        wrong = grade is not None and not grade.is_correct
+        turn = CourseTurn(emit=emit, review_question=question if wrong else None, grade=grade)
+        request_text = req.question if grade is None else f"我选 {grade.selected}"
+        prior_course_question = None
+        if req.question is not None and is_topicless_quiz_request(req.question):
+            prior_course_question = await store.latest_grounded_question(session_id)
+            turn.needs_quiz_topic = prior_course_question is None
+        messages = None
+        if not turn.needs_quiz_topic and (grade is None or wrong):
+            if wrong:
+                emit({"type": "study_progress", "progress": f"第 {grade.number} 题答错 → 正在复习错题"})
+            agent_input = (
+                f"程序已判定本轮第 {grade.number} 题答错。请加载 quiz-review 读取错题记录。"
+                if wrong else request_text
+            )
+            if prior_course_question:
+                agent_input = (
+                    f"同一会话前一轮有课件依据的用户问题：{prior_course_question}\n"
+                    f"用户本轮请求：{request_text}\n"
+                    "请沿用前一轮可确定的知识点，按本轮请求查课件并出题。"
+                    "如果前一轮没有清楚的主题，再询问用户。"
+                )
+            elif grade is None and state.pending_quiz_request:
+                agent_input = (
+                    f"程序提示：正在等待用户指定出题知识点。先前请求：{state.pending_quiz_request}\n"
+                    f"用户本轮消息：{request_text}"
+                )
+            try:
+                model_input = {"messages": [HumanMessage(content=agent_input)]}
+                config = _session_config(session_id)
+                if emit_token is None or wrong or prior_course_question:
+                    result = await agent.ainvoke(model_input, config=config, context=turn, durability="exit")
+                    messages = result["messages"]
+                else:
+                    async for mode, data in agent.astream(
+                        model_input, config=config, context=turn, durability="exit",
+                        stream_mode=["messages", "values"],
+                    ):
+                        if mode == "values":
+                            messages = data["messages"]
+                        elif not turn.loaded and not turn.needs_quiz_topic:
+                            chunk, metadata = data
+                            if (
+                                metadata.get("langgraph_node") == "model"
+                                and isinstance(chunk, AIMessageChunk)
+                                and not chunk.tool_call_chunks
+                            ):
+                                if text := _extract_text(chunk.content):
+                                    emit_token(text)
+            except Exception as exc:
+                print(f"模型请求失败：{exc}")
+                raise HTTPException(status_code=502, detail=_friendly_model_error(exc)) from exc
+
+        update = None
+        if grade:
+            answer, sources, update, action = grade_result(turn, state, question, grade)
+        elif turn.needs_quiz_topic:
+            state.pending_quiz_request = request_text
+            answer, sources, action = ASK_QUIZ_TOPIC, [], "await_quiz_topic"
+            update = StudyUpdate(
+                progress="等待指定知识点", question=question.public() if question else None,
+            )
+        elif "course-explain" in turn.loaded:
+            answer, sources, update, action = lesson_result(turn, state, request_text)
+        else:
+            answer = _extract_text(messages[-1].content)
+            sources = list(dict.fromkeys(source for search in turn.searches for source in search["sources"]))
+
+        used_rag = bool(turn.searches)
+        if update:
+            audit = turn.audit(update, action, sources)
+            try:
+                await store.append_exchange(
+                    session_id, request_text, answer, used_rag, sources,
+                    study_state=state.model_dump(), study_version=version,
+                    study_update=update.model_dump(), study_audit=audit,
+                )
+            except StudyConflict as exc:
+                raise HTTPException(status_code=409, detail="练习已更新，请刷新会话。") from exc
+            study_logger.info("course_turn %s", json.dumps(
+                {"session_id": session_id, **audit}, ensure_ascii=False,
+            ))
+            saved = True
+        else:
+            try:
+                await store.append_exchange(session_id, request_text, answer, used_rag, sources)
+                saved = True
+            except Exception as exc:
+                print(f"保存会话记录失败：{exc}")
+                saved = False
+
+    return ChatResponse(
+        answer=answer, sources=sources, used_rag=used_rag, session_id=session_id, study=update,
+    ), saved
+
 
 
 def _friendly_model_error(exc: Exception) -> str:
@@ -350,105 +508,53 @@ async def health():
 
 @app.post("/chat", response_model=ChatResponse)
 async def chat(req: ChatRequest):
-    """同步聊天：等待完整回答后一次性返回。"""
-    agent = _app_state.get("agent")
-    if not agent:
+    if "agent" not in _app_state:
         raise HTTPException(status_code=503, detail="Agent 未就绪")
+    response, _ = await _run_turn(req, req.session_id or str(uuid4()), lambda event: None)
+    return response
 
-    session_id = req.session_id or str(uuid4())
+
+async def _sse_generator(req: ChatRequest, session_id: str):
+    events: asyncio.Queue[dict | None] = asyncio.Queue()
+    streamed_parts: list[str] = []
+
+    def emit_token(text: str):
+        streamed_parts.append(text)
+        events.put_nowait({"type": "token", "content": text})
+
+    async def run():
+        try:
+            response, saved = await _run_turn(req, session_id, events.put_nowait, emit_token)
+            if response.sources:
+                events.put_nowait({"type": "sources", "sources": response.sources})
+            streamed = "".join(streamed_parts)
+            if response.answer.startswith(streamed):
+                if remaining := response.answer[len(streamed):]:
+                    emit_token(remaining)
+            else:
+                events.put_nowait({"type": "token", "content": response.answer, "replace": True})
+            if response.study:
+                events.put_nowait({"type": "study", **response.study.model_dump()})
+            if not saved:
+                events.put_nowait({"type": "warning", "message": "回答已生成，但会话记录保存失败。"})
+            events.put_nowait({"type": "done", "session_id": session_id})
+        except HTTPException as exc:
+            events.put_nowait({"type": "error", "message": exc.detail, "status": exc.status_code})
+        except Exception:
+            study_logger.exception("保存课程会话失败")
+            events.put_nowait({"type": "error", "message": "会话处理失败，请稍后重试。"})
+        finally:
+            events.put_nowait(None)
+
+    worker = asyncio.create_task(run())
     try:
-        result = await agent.ainvoke(
-            {"messages": [HumanMessage(content=req.question)]},
-            config=_session_config(session_id),
-        )
-    except Exception as exc:
-        print(f"模型请求失败：{exc}")
-        raise HTTPException(status_code=502, detail=_friendly_model_error(exc)) from exc
-    # ainvoke：异步运行 Agent，等待所有步骤（思考→检索→再思考→回答）全部完成
-    messages = result["messages"]  # 取出完整的消息历史（包含用户消息、工具调用、工具结果、AI回答）
+        while (event := await events.get()) is not None:
+            yield _sse(event)
+    finally:
+        worker.cancel()
+        with suppress(asyncio.CancelledError):
+            await worker
 
-    # checkpointer 返回的是整段会话；来源只统计本轮问题之后的工具消息。
-    last_human_index = max(
-        (i for i, message in enumerate(messages) if isinstance(message, HumanMessage)),
-        default=-1,
-    )
-    current_messages = messages[last_human_index + 1:]
-
-    sources: list[str] = []
-    seen: set[str] = set()
-    for m in current_messages:
-        if isinstance(m, ToolMessage):  # ToolMessage 是工具执行完后返回的消息，内容是检索结果文本
-            for src in _parse_sources(m.content):
-                if src not in seen:    # 用 set 去重，同一个来源只记录一次
-                    seen.add(src)
-                    sources.append(src)
-
-    used_rag = bool(sources) or any(isinstance(m, ToolMessage) for m in current_messages)
-    answer = _extract_text(messages[-1].content)  # 最后一条消息就是 AI 的最终回答
-    await _record_exchange(session_id, req.question, answer, used_rag, sources)
-    return ChatResponse(answer=answer, used_rag=used_rag, sources=sources, session_id=session_id)
-
-
-async def _sse_generator(question: str, session_id: str):
-    """产生 SSE 事件流：searching → sources → token → done/error。"""
-    agent = _app_state["agent"]
-    answer_parts: list[str] = []
-    collected_sources: list[str] = []
-    seen_sources: set[str] = set()
-    used_rag = False
-
-    try:
-        async for event in agent.astream_events(
-            {"messages": [HumanMessage(content=question)]},
-            config=_session_config(session_id),
-            version="v2",  # LangGraph 事件流协议版本，v2 更细粒度
-        ):
-            kind = event["event"]       # 事件类型，如 "on_tool_start"、"on_chat_model_stream"
-            name = event.get("name", "") # 触发事件的组件名，如 "search_course_notes"
-
-            if kind == "on_tool_start" and name == "search_course_notes":
-                used_rag = True
-                query = event["data"].get("input", {}).get("query", "")
-                yield _sse({"type": "searching", "query": query})
-
-            elif kind == "on_tool_end" and name == "search_course_notes":
-                raw = event["data"].get("output", "")
-                output = raw.content if hasattr(raw, "content") else str(raw)
-                sources = _parse_sources(output)
-                for source in sources:
-                    if source not in seen_sources:
-                        seen_sources.add(source)
-                        collected_sources.append(source)
-                if sources:
-                    yield _sse({"type": "sources", "sources": sources})
-
-            elif (
-                kind == "on_chat_model_stream"
-                and "reranker" not in event.get("tags", [])
-                and event.get("metadata", {}).get("lc_source") != "summarization"
-            ):
-                chunk = event["data"].get("chunk")
-                if chunk and hasattr(chunk, "content"):
-                    text = _extract_text(chunk.content)
-                    if text:
-                        answer_parts.append(text)
-                        yield _sse({"type": "token", "content": text})
-
-    except Exception as exc:
-        print(f"流式模型请求失败：{exc}")
-        yield _sse({"type": "error", "message": _friendly_model_error(exc)})
-        return
-
-    saved = await _record_exchange(
-        session_id,
-        question,
-        "".join(answer_parts),
-        used_rag,
-        collected_sources,
-    )
-    if not saved:
-        yield _sse({"type": "warning", "message": "回答已生成，但会话记录保存失败。"})
-    yield _sse({"type": "done", "session_id": session_id})
 
 
 def _sse(data: dict) -> str:
@@ -463,9 +569,10 @@ async def chat_stream(req: ChatRequest):
     流式聊天（Server-Sent Events）。
 
     事件类型：
-    - `searching`：Agent 正在检索，附带 query
+    - `searching`：Agent 正在检索，普通问答可附带 query
     - `sources`：检索到的来源列表
-    - `token`：LLM 生成的文字片段（逐字流式）
+    - `token`：回答增量，`replace: true` 表示以保存的正文替换已显示文字
+    - `study_progress` / `study`：学习进度，以及可展示的题目和判题结果
     - `error`：模型服务失败，附带可读错误信息
     - `warning`：回答成功，但页面聊天记录保存失败
     - `done`：流结束
@@ -474,7 +581,7 @@ async def chat_stream(req: ChatRequest):
         raise HTTPException(status_code=503, detail="Agent 未就绪")
 
     return StreamingResponse(
-        _sse_generator(req.question, req.session_id or str(uuid4())),
+        _sse_generator(req, req.session_id or str(uuid4())),
         media_type="text/event-stream", # 告诉浏览器这是 SSE 流，不要等响应结束再处理
         headers={
             "Cache-Control": "no-cache",      # 禁止缓存，每次都要实时数据
@@ -498,7 +605,8 @@ async def get_session(session_id: str):
     store: ConversationStore | None = _app_state.get("conversation_store")
     if store is None:
         raise HTTPException(status_code=503, detail="会话记录层未就绪")
-    conversation = await store.get_conversation(session_id)
+    async with _session_lock(session_id):
+        conversation = await store.get_conversation(session_id)
     if conversation is None:
         raise HTTPException(status_code=404, detail="会话不存在")
     return conversation
@@ -530,6 +638,7 @@ async def clear_session(session_id: str):
     store: ConversationStore | None = _app_state.get("conversation_store")
     if not checkpointer or store is None:
         raise HTTPException(status_code=503, detail="记忆层未就绪")
-    await checkpointer.adelete_thread(session_id)
-    await store.delete_conversation(session_id)
+    async with _session_lock(session_id):
+        await checkpointer.adelete_thread(session_id)
+        await store.delete_conversation(session_id)
     return {"status": "cleared", "session_id": session_id}

@@ -14,7 +14,7 @@ from langchain_openai import ChatOpenAI, OpenAIEmbeddings
 BASE_DIR = Path(__file__).resolve().parent
 load_dotenv(BASE_DIR / ".env")
 
-CHAT_MODEL = os.getenv("CHAT_MODEL", "qwen3.5-flash")
+CHAT_MODEL = os.getenv("CHAT_MODEL", "qwen3.8-flash")
 SUMMARY_MODEL = os.getenv("SUMMARY_MODEL", CHAT_MODEL)
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-v4")
 EMBEDDING_DIMENSIONS = int(os.getenv("EMBEDDING_DIMENSIONS", "1024"))

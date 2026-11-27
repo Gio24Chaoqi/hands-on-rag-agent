@@ -417,6 +417,36 @@
       footer { padding: 12px 14px; }
       .msg { max-width: 88%; }
     }
+    .study-progress {
+      max-width: 820px;
+      margin: 0 auto 8px;
+      color: #505c73;
+      font-size: 13px;
+    }
+    .quiz-card {
+      display: grid;
+      gap: 8px;
+      padding: 12px 14px;
+      margin-top: 8px;
+      border: 1px solid #d7dfed;
+      border-radius: 10px;
+      background: #f7f9fe;
+      width: 100%;
+      font-size: 14px;
+    }
+    .quiz-card button {
+      text-align: left;
+      padding: 8px 10px;
+      border: 1px solid #d3dced;
+      background: #fff;
+      color: #253658;
+      border-radius: 6px;
+      cursor: pointer;
+      font: inherit;
+    }
+    .quiz-card button:hover:not(:disabled) { border-color: #4f6eb0; background: #eff4ff; }
+    .quiz-card button:disabled { opacity: 0.65; cursor: default; }
+    .quiz-grade { font-weight: 600; padding: 4px 0; }
   </style>
 </head>
 <body>
@@ -450,6 +480,7 @@
     </div>
 
     <footer>
+      <div id="studyProgress" class="study-progress" role="status" hidden></div>
       <div class="input-row">
         <textarea id="input" maxlength="8000" placeholder="输入问题，Enter 发送 · Shift+Enter 换行"></textarea>
         <button id="sendBtn" onclick="send()">发送</button>
@@ -490,10 +521,12 @@ let conversations = [];
 let menuConversation = null;
 let dialogMode = null;
 let dialogConversation = null;
+let pendingQuestion = null;
 
 // LLM 输出的列表项之间常有空行，marked 会判定为 loose 列表，把每个 <li> 的文字
 // 包进 <p>。<p> 带默认上下 margin，会让列表项间距偏大，这里用 DOM 把 <p> 拆开。
 function renderMd(text) {
+  if (!window.marked) return esc(text).replace(/\n/g, '<br>');
   const tmp = document.createElement('div');
   tmp.innerHTML = marked.parse(text);
   tmp.querySelectorAll('li > p').forEach(p => {
@@ -514,6 +547,7 @@ fetch(`${API}/health`)
 const chatEl   = document.getElementById('chat');
 const inputEl  = document.getElementById('input');
 const sendBtn  = document.getElementById('sendBtn');
+const studyProgressEl = document.getElementById('studyProgress');
 const workspaceEl = document.getElementById('workspace');
 const conversationListEl = document.getElementById('conversationList');
 const conversationMenuEl = document.getElementById('conversationMenu');
@@ -621,6 +655,63 @@ async function loadConversationList(loadCurrent = false) {
   }
 }
 
+function showStudyProgress(progress) {
+  studyProgressEl.textContent = progress;
+  studyProgressEl.hidden = !progress;
+}
+
+function updateQuizButtons() {
+  chatEl.querySelectorAll('.quiz-card').forEach(card => {
+    card.querySelectorAll('button').forEach(button => {
+      button.disabled = sendBtn.disabled || card.dataset.questionId !== pendingQuestion;
+    });
+  });
+}
+
+function renderStudy(study, messageEl) {
+  if (!study) return;
+  pendingQuestion = study.question?.id ?? null;
+  showStudyProgress(study.progress);
+  if (study.grade) {
+    const grade = document.createElement('div');
+    grade.className = 'quiz-grade';
+    grade.textContent = study.grade.is_correct
+      ? `第 ${study.grade.number} 题答对 · ${study.grade.selected}`
+      : `第 ${study.grade.number} 题答错 · 你选了 ${study.grade.selected}，正确选项是 ${study.grade.correct}`;
+    messageEl.prepend(grade);
+  }
+  const question = study.question;
+  const alreadyShown = [...chatEl.querySelectorAll('.quiz-card')]
+    .some(card => card.dataset.questionId === question?.id);
+  if (question && !alreadyShown) {
+    const card = document.createElement('div');
+    card.className = 'quiz-card';
+    card.dataset.questionId = question.id;
+    const title = document.createElement('strong');
+    title.textContent = `第 ${question.number} 题 · ${question.remedial ? '针对性练习' : '单选'}`;
+    const prompt = document.createElement('p');
+    prompt.textContent = question.prompt;
+    card.append(title, prompt);
+    for (const [option, text] of Object.entries(question.options)) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = `${option}. ${text}`;
+      button.addEventListener('click', () => send({ question_id: question.id, option }));
+      card.appendChild(button);
+    }
+    const sources = document.createElement('div');
+    sources.className = 'sources';
+    question.sources.forEach(source => {
+      const badge = document.createElement('span');
+      badge.className = 'badge';
+      badge.textContent = source;
+      sources.appendChild(badge);
+    });
+    card.appendChild(sources);
+    messageEl.appendChild(card);
+  }
+}
+
 function addStoredMessage(message) {
   const msgDiv = document.createElement('div');
   msgDiv.className = `msg ${message.role}`;
@@ -646,6 +737,7 @@ function addStoredMessage(message) {
     msgDiv.append(hint, sources);
   }
   chatEl.appendChild(msgDiv);
+  renderStudy(message.study, msgDiv);
 }
 
 async function openConversation(id) {
@@ -658,7 +750,10 @@ async function openConversation(id) {
     sessionId = id;
     sessionStorage.setItem(SESSION_KEY, sessionId);
     chatEl.innerHTML = '';
+    pendingQuestion = null;
+    showStudyProgress('');
     conversation.messages.forEach(addStoredMessage);
+    updateQuizButtons();
     if (!conversation.messages.length) {
       chatEl.innerHTML = '<div class="welcome" id="welcome">这个对话还没有消息。</div>';
     }
@@ -675,6 +770,8 @@ function newChat() {
   if (sendBtn.disabled) return;
   sessionId = createSessionId();
   sessionStorage.setItem(SESSION_KEY, sessionId);
+  pendingQuestion = null;
+  showStudyProgress('');
   chatEl.innerHTML = `<div class="welcome" id="welcome">
     <strong>新对话已开始。</strong><br>
     之前的对话已保留在左侧列表中。
@@ -790,13 +887,23 @@ document.addEventListener('keydown', event => {
 });
 window.addEventListener('resize', hideConversationMenu);
 
-async function send() {
-  const q = inputEl.value.trim();
+async function send(selection = null) {
+  const typed = inputEl.value.trim();
+  const option = /^(?:(?:我)?选\s*)?([A-D])\s*[。.]?$/i.exec(typed);
+  if (!selection && pendingQuestion && option) {
+    selection = { question_id: pendingQuestion, option: option[1].toUpperCase() };
+  }
+  if (selection && selection.question_id !== pendingQuestion) return;
+  const q = selection ? `我选 ${selection.option}` : typed;
   if (!q || sendBtn.disabled) return;
+  const previousProgress = studyProgressEl.textContent;
+  let refresh = false;
+  let completed = false;
 
   document.getElementById('welcome')?.remove();
   inputEl.value = '';
   sendBtn.disabled = true;
+  updateQuizButtons();
 
   // User bubble
   const userDiv = document.createElement('div');
@@ -835,7 +942,9 @@ async function send() {
     const res = await fetch(`${API}/chat/stream`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ question: q, session_id: sessionId }),
+      body: JSON.stringify(selection
+        ? { quiz_answer: selection, session_id: sessionId }
+        : { question: q, session_id: sessionId }),
     });
 
     if (!res.ok) {
@@ -866,7 +975,9 @@ async function send() {
 
         if (ev.type === 'searching') {
           hintEl.className = 'hint searching';
-          hintEl.innerHTML = `<span class="spin">↻</span> 检索中：${esc(ev.query)}`;
+          hintEl.innerHTML = ev.query
+            ? `<span class="spin">↻</span> 检索中：${esc(ev.query)}`
+            : '<span class="spin">↻</span> 查课件…';
 
         } else if (ev.type === 'sources') {
           hintEl.className = 'hint';
@@ -875,37 +986,51 @@ async function send() {
           sourcesEl.innerHTML = [...displayedSources].map(s => `<span class="badge">${esc(s)}</span>`).join('');
 
         } else if (ev.type === 'token') {
-          fullText += ev.content;
+          fullText = ev.replace ? ev.content : fullText + ev.content;
           bubble.innerHTML = renderMd(fullText);
           bubble.appendChild(cursor);
           scrollBottom();
 
+        } else if (ev.type === 'study_progress') {
+          showStudyProgress(ev.progress);
+
+        } else if (ev.type === 'study') {
+          renderStudy(ev, msgDiv);
+          scrollBottom();
+
         } else if (ev.type === 'error') {
+          completed = true;
           bubble.innerHTML = `<strong>请求失败</strong><br>${esc(ev.message)}`;
           cursor.remove();
           hintEl.remove();
+          showStudyProgress(previousProgress);
+          refresh = ev.status === 409;
 
         } else if (ev.type === 'warning') {
           hintEl.className = 'hint';
           hintEl.textContent = ev.message;
 
         } else if (ev.type === 'done') {
+          completed = true;
           if (ev.session_id) {
             sessionId = ev.session_id;
             sessionStorage.setItem(SESSION_KEY, sessionId);
           }
           cursor.remove();
-          if (!hintEl.childNodes.length) hintEl.remove();
+          if (!hintEl.childNodes.length || hintEl.classList.contains('searching')) hintEl.remove();
         }
       }
     }
   } catch (err) {
     bubble.innerHTML = '无法连接后端服务：' + esc(err.message);
     cursor.remove();
+    showStudyProgress(previousProgress);
   }
 
   await loadConversationList();
   sendBtn.disabled = false;
+  if (refresh || (selection && !completed)) await openConversation(sessionId);
+  updateQuizButtons();
   inputEl.focus();
 }
 

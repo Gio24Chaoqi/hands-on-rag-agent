@@ -41,9 +41,13 @@ Day 6
 Day 7
 └── 15. 对话列表（完整历史 + 重命名 + 删除 + 移动端抽屉） conversation_store.py / index.html
 
+Day 8
+├── 16. 课件讲解与单选练习（按需加载 Skill + 承接主题） api.py / course_study.py
+└── 17. 程序判分与错题复习（练习状态 + 审计日志） course_study.py / conversation_store.py
+
 Coming soon
-├── 16. LLM-as-Judge 评测
-└── 17. GitHub CI/CD
+├── 18. LLM-as-Judge 评测
+└── 19. GitHub CI/CD
 ```
 
 ---
@@ -65,6 +69,8 @@ pip install -r requirements.txt
 ```dotenv
 DASHSCOPE_API_KEY=你的百炼_API_Key
 DASHSCOPE_BASE_URL=https://你的北京业务空间地址/compatible-mode/v1
+CHAT_MODEL=qwen3.8-flash
+SUMMARY_MODEL=qwen3.8-flash
 ```
 
 > `.env` 已被 `.gitignore` 排除，不会被提交。
@@ -105,6 +111,8 @@ docker compose up --build -d
 - API 文档：`http://localhost:8000/docs`
 - 健康检查：`http://localhost:8000/health`
 
+更新代码或 Skill 文件后，用 `docker compose up -d --build rag-api` 重建服务。只修改 `.env` 中的模型配置时，用 `docker compose up -d --force-recreate rag-api` 让容器重新读取配置。两种方式都会保留 SQLite 命名卷。
+
 查看日志和停止服务：
 
 ```bash
@@ -143,8 +151,9 @@ APP_PORT=8080
 | `rag_persistent.py` | `python rag_persistent.py` | 从磁盘加载向量库，交互式问答，显示命中来源 |
 | `rag_agent.py` | `python rag_agent.py` | LangGraph Agent，LLM 自主决定要不要检索 |
 | `api.py` | `uvicorn api:app --reload` | FastAPI 服务，两阶段检索 + SQLite 持久记忆 + SSE 流式 |
-| `conversation_store.py` | 由 API 调用 | SQLite 会话标题与完整页面聊天记录存储层 |
-| `index.html` | 访问 `http://localhost:8000` | 聊天前端，支持左侧历史、重新打开、重命名和删除 |
+| `conversation_store.py` | 由 API 调用 | SQLite 会话、页面消息、练习状态和审计事件 |
+| `course_study.py` | 由 API 调用 | Skill 加载、课件引用核验和练习流程 |
+| `index.html` | 访问 `http://localhost:8000` | 聊天历史、引用、练习题和判题进度 |
 
 ---
 
@@ -156,7 +165,7 @@ APP_PORT=8080
 |---|---|---|
 | `GET` | `/health` | 健康检查，返回向量库条数 |
 | `POST` | `/chat` | 同步聊天，等回答生成完毕后一次性返回 |
-| `POST` | `/chat/stream` | 流式聊天（SSE），逐字推送 token |
+| `POST` | `/chat/stream` | SSE 聊天，逐段推送普通回答，并推送检索和学习进度 |
 | `GET` | `/sessions` | 获取左侧会话列表 |
 | `GET` | `/sessions/{session_id}` | 获取完整页面聊天记录 |
 | `PATCH` | `/sessions/{session_id}` | 重命名会话 |
@@ -171,18 +180,39 @@ APP_PORT=8080
 }
 ```
 
+提交选项时，将 `question` 换成 `quiz_answer`，带上当前题的 ID 和选项。例如 `{"session_id":"browser-tab-123","quiz_answer":{"question_id":"从 study.question.id 取得","option":"A"}}`。服务端校验题目仍在待答，再用 SQLite 保存的标准答案判分。重复或已过期的题目提交会返回 HTTP 409，SSE 则发送带 `status: 409` 的错误事件。
+
 ### 流式接口事件格式
 
 `/chat/stream` 返回 Server-Sent Events，每条格式为 `data: {json}\n\n`：
 
 | `type` | 含义 | 附带字段 |
 |---|---|---|
-| `searching` | Agent 正在检索 | `query`：检索词 |
-| `sources` | 检索命中的来源 | `sources`：来源列表 |
-| `token` | LLM 生成的文字片段 | `content`：文本 |
-| `error` | 模型服务请求失败 | `message`：可读错误原因 |
+| `searching` | Agent 正在检索课件 | 可选 `query`：普通问答的检索词 |
+| `sources` | 回答的课件出处 | `sources`：文件名和 PDF 阅读器页码 |
+| `token` | 回答的文字增量 | `content`：文本。若有 `replace: true`，以该文本替换已显示的正文 |
+| `study_progress` | 学习步骤进行中 | `progress`：进度文本 |
+| `study` | 已保存的学习结果 | `progress`、`question`（待答题）、`grade`（已判题） |
+| `error` | 本轮请求失败 | `message`：可读错误原因，过期题目提交带 `status: 409` |
 | `warning` | 回答成功但页面记录保存失败 | `message`：警告信息 |
 | `done` | 流结束 | `session_id`：本次会话 ID |
+
+普通问答随模型生成逐段显示。出题和错题复习先显示进度，再返回经过校验的讲解、公开题目与判题结果。
+
+### 讲解、单选和错题复习演示
+
+在新会话里先问「你能出题吗？」时，助手会询问知识点。回复「GraphQL」后，它会查课件并开始出题。
+
+如果在同一会话里刚问完「什么是用户认证」，直接发「帮我出一道练习题吧」，助手会沿用用户认证作为出题主题。
+
+1. 确认向量库已收录 `docs/GraphQL.pdf`，启动服务并打开聊天页。
+2. 新建对话并发送「我总分不清 REST 和 GraphQL。按课件讲一下，再出两道题。」确认讲解附有 `GraphQL.pdf` 的页码，聊天里只出现第 1 题的题干和选项。
+3. 刷新页面，重新打开该会话。第 1 题仍待答，可以点击选项或输入「我选 A」等。
+4. 选对时，页面显示判题结果、关键点和第 2 题。另开一轮练习并故意选错，页面会显示「正在复习错题」，再给出错项解释和课件出处。如果已引用的片段不足，Agent 会补查。依据充分时，先做同一知识点的针对性练习，再回到原练习队列。
+5. 用原始验收问题「我总分不清数据湖和数据仓库。按课件讲一下，再出两道题。」试缺资料路径。当前课件的 `Week1_data_access.pdf` 第 2 页只把数据湖标为超出课程范围，没有提供数据湖和数据仓库的对比依据。助手应指出缺少的定义或对比资料。要用这个主题完整演示，请先将含相关内容的课件加入 `docs/` 并重新建库。
+6. 再问一句普通课程问题，例如「用一句话回答什么是 REST」。确认仍能得到带课件出处的回答。
+
+Agent 按需加载 `course-explain`。只有程序判错后才能加载 `quiz-review`。同步接口、SSE 和历史记录中的待答题均只返回公开字段。SQLite 的 `course_events.audit_json` 可查看实际加载的 Skill、检索词与引用、题目编号、判题结果和下一步动作。自动化测试用同一道题验证了答对和答错的分支。
 
 ---
 
@@ -217,7 +247,7 @@ APP_PORT=8080
 
 LangGraph `AsyncSqliteSaver` 以 `session_id` 为隔离边界，把 Agent checkpoint 保存到 `memory_data/checkpoints.sqlite3`。同一 ID 可以跨服务重启继续追问，不同 ID 互不串话；只有明确执行“删除对话”才会从 SQLite 清除旧会话。SQLite 适合单机部署，多实例部署可再迁移到 Postgres checkpointer。
 
-长对话通过 `SummarizationMiddleware` 控制上下文：默认累计到约 24K Token 时，用 `qwen3.5-flash` 摘要较早消息并永久写回 checkpoint，同时保留最近约 8K Token 的原始消息。单次问题最多 8,000 字符，这些阈值都可在 `.env` 中覆盖。
+长对话通过 `SummarizationMiddleware` 控制上下文。默认累计到约 24K Token 时，用 `SUMMARY_MODEL` 摘要较早消息并写回 checkpoint，同时保留最近约 8K Token 的原始消息。单次问题最多 8,000 字符，这些阈值都可在 `.env` 中覆盖。
 
 页面聊天记录由独立的 `conversation_messages` 表完整保存，不受摘要裁剪影响。新对话会保留旧历史；删除操作才会同时清除页面记录和对应的 Agent checkpoint。
 
@@ -247,7 +277,12 @@ fin-rag-dev/
 ├── chroma_db_bailian/      # 百炼 Embedding 向量库（自动生成，不提交）
 ├── memory_data/            # SQLite 会话记忆（自动生成，不提交）
 ├── model_provider.py       # 百炼模型配置与客户端工厂
-├── conversation_store.py   # 会话标题与完整页面聊天记录
+├── conversation_store.py   # 会话消息、练习状态和审计事件
+├── course_study.py         # Skill 加载、课件引用和练习流程
+├── skills/
+│   ├── course-notes-search/SKILL.md
+│   ├── course-explain/SKILL.md
+│   └── quiz-review/SKILL.md
 ├── hello_llm.py
 ├── manual_rag.py
 ├── embed_intro.py
@@ -264,7 +299,8 @@ fin-rag-dev/
 ├── RAG_学习笔记_Day4.md
 ├── RAG_学习笔记_Day5.md
 ├── RAG_学习笔记_Day6.md
-└── RAG_学习笔记_Day7.md
+├── RAG_学习笔记_Day7.md
+└── RAG_学习笔记_Day8.md
 ```
 
 ---
@@ -278,16 +314,17 @@ fin-rag-dev/
 - [Day 5 笔记](RAG_学习笔记_Day5.md)：Docker 容器化、百炼模型迁移、向量库重建、网络错误排查
 - [Day 6 笔记](RAG_学习笔记_Day6.md)：AsyncSqliteSaver、跨重启记忆、摘要压缩、最近 Token 窗口
 - [Day 7 笔记](RAG_学习笔记_Day7.md)：对话列表、完整历史、右键菜单、重命名与删除
+- 课件讲解、程序判分、错题复习、主题分流和 SSE 排查。[Day 8 笔记](RAG_学习笔记_Day8.md)
 
 ---
 
 ## 使用的模型
 
-| 用途 | 模型 |
+| 用途 | 代码默认值 |
 |---|---|
-| 对话生成 | `qwen3.5-flash` |
-| 历史摘要 | `qwen3.5-flash`（可通过 `SUMMARY_MODEL` 单独覆盖） |
+| 对话生成 | `qwen3.8-flash` |
+| 历史摘要 | 随 `CHAT_MODEL`，可用 `SUMMARY_MODEL` 单独设置 |
 | 候选重排 | `qwen3-rerank` |
 | 向量嵌入 | `text-embedding-v4`（1024 维） |
 
-模型名称和维度都可通过 `.env` 覆盖；生成、Embedding 和 Rerank 共用同一个百炼 API Key。
+模型名称和维度都可通过 `.env` 设置。若从 `.env.example` 复制了模型项，实际调用会使用其中显式配置的值。运行中的对话模型和摘要模型可通过 `/health` 确认。生成、Embedding 和 Rerank 共用同一个百炼 API Key。

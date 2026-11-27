@@ -13,6 +13,10 @@ from pathlib import Path
 import aiosqlite
 
 
+class StudyConflict(Exception):
+    """另一个请求已经更新了本会话的练习。"""
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
@@ -64,6 +68,18 @@ class ConversationStore:
                 ON conversation_messages(session_id, id);
             CREATE INDEX IF NOT EXISTS idx_conversations_updated
                 ON conversations(updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS course_states (
+                session_id TEXT PRIMARY KEY REFERENCES conversations(session_id) ON DELETE CASCADE,
+                version INTEGER NOT NULL,
+                state_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS course_events (
+                message_id INTEGER PRIMARY KEY REFERENCES conversation_messages(id) ON DELETE CASCADE,
+                public_json TEXT NOT NULL,
+                audit_json TEXT NOT NULL
+            );
             """
         )
         await self._conn.commit()
@@ -85,6 +101,11 @@ class ConversationStore:
         answer: str,
         used_rag: bool,
         sources: list[str],
+        *,
+        study_state: dict | None = None,
+        study_version: int = 0,
+        study_update: dict | None = None,
+        study_audit: dict | None = None,
     ) -> None:
         conn = self._connection()
         now = _now()
@@ -107,7 +128,7 @@ class ConversationStore:
                     """,
                     (session_id, question, now),
                 )
-                await conn.execute(
+                assistant = await conn.execute(
                     """
                     INSERT INTO conversation_messages
                         (session_id, role, content, used_rag, sources_json, created_at)
@@ -121,14 +142,73 @@ class ConversationStore:
                         now,
                     ),
                 )
+                if study_state is not None:
+                    state_json = json.dumps(study_state, ensure_ascii=False)
+                    if study_version:
+                        cursor = await conn.execute(
+                            """
+                            UPDATE course_states SET version = ?, state_json = ?
+                            WHERE session_id = ? AND version = ?
+                            """,
+                            (study_version + 1, state_json, session_id, study_version),
+                        )
+                    else:
+                        cursor = await conn.execute(
+                            "INSERT OR IGNORE INTO course_states VALUES (?, 1, ?)",
+                            (session_id, state_json),
+                        )
+                    if cursor.rowcount != 1:
+                        raise StudyConflict
+                    await conn.execute(
+                        "INSERT INTO course_events VALUES (?, ?, ?)",
+                        (assistant.lastrowid, json.dumps(study_update, ensure_ascii=False),
+                         json.dumps(study_audit, ensure_ascii=False)),
+                    )
                 await conn.execute(
                     "UPDATE conversations SET updated_at = ? WHERE session_id = ?",
                     (now, session_id),
                 )
                 await conn.commit()
-            except Exception:
+            except BaseException:
                 await conn.rollback()
                 raise
+
+    async def get_study(self, session_id: str) -> tuple[int, dict]:
+        async with self._lock:
+            async with self._connection().execute(
+                "SELECT version, state_json FROM course_states WHERE session_id = ?", (session_id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+        return (row["version"], json.loads(row["state_json"])) if row else (0, {})
+
+    async def latest_grounded_question(self, session_id: str) -> str | None:
+        """只从同一会话最近的课件问答继承出题主题。"""
+        async with self._lock:
+            async with self._connection().execute(
+                """
+                SELECT m.role, m.content, m.used_rag, m.sources_json, e.audit_json
+                FROM conversation_messages AS m
+                LEFT JOIN course_events AS e ON e.message_id = m.id
+                WHERE m.session_id = ?
+                ORDER BY m.id DESC LIMIT 4
+                """,
+                (session_id,),
+            ) as cursor:
+                rows = await cursor.fetchall()
+        if len(rows) < 2:
+            return None
+        reply, request = rows[:2]
+        # 允许重试一次此前被追问主题的请求，沿用追问之前紧邻的课件问答。
+        if len(rows) == 4 and reply["audit_json"]:
+            audit = json.loads(reply["audit_json"])
+            if audit.get("next_action") == "await_quiz_topic":
+                reply, request = rows[2:]
+        if (
+            reply["role"] == "assistant" and request["role"] == "user"
+            and reply["used_rag"] and json.loads(reply["sources_json"])
+        ):
+            return request["content"]
+        return None
 
     async def list_conversations(self) -> list[dict]:
         conn = self._connection()
@@ -160,10 +240,12 @@ class ConversationStore:
 
         async with conn.execute(
             """
-            SELECT id, role, content, used_rag, sources_json, created_at
-            FROM conversation_messages
-            WHERE session_id = ?
-            ORDER BY id
+            SELECT m.id, m.role, m.content, m.used_rag, m.sources_json, m.created_at,
+                   e.public_json
+            FROM conversation_messages AS m
+            LEFT JOIN course_events AS e ON e.message_id = m.id
+            WHERE m.session_id = ?
+            ORDER BY m.id
             """,
             (session_id,),
         ) as cursor:
@@ -178,6 +260,9 @@ class ConversationStore:
                 item.pop("sources_json", None)
                 item["sources"] = []
             item["used_rag"] = bool(item["used_rag"])
+            public_json = item.pop("public_json")
+            if public_json is not None:
+                item["study"] = json.loads(public_json)
             messages.append(item)
 
         result = dict(conversation)
